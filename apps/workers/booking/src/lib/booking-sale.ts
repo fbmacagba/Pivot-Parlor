@@ -63,13 +63,18 @@ interface StateRow {
 
 const refuse = (status: 400 | 404 | 409, error: string): BookingQuoteResult => ({ ok: false, status, error });
 
-/** One live sale per booking: a pending, completed, refunded or disputed sale
- *  already holds it (a voided one does not). */
+/** The sale statuses that hold a booking: a pending, completed, refunded or
+ *  disputed sale (a voided one does not). One list for the pre-check and the
+ *  in-batch guard below, so the two cannot drift apart. */
+const LIVE_SALE_STATUSES_SQL = "('pending','completed','refunded','disputed')";
+
+/** One live sale per booking: a sale in LIVE_SALE_STATUSES_SQL already
+ *  holds it. */
 export async function hasLiveSale(db: D1Database, shopId: string, bookingId: string): Promise<boolean> {
   const liveSale = await db
     .prepare(
       `SELECT id FROM sales
-       WHERE booking_id = ? AND shop_id = ? AND status IN ('pending','completed','refunded','disputed') LIMIT 1`
+       WHERE booking_id = ? AND shop_id = ? AND status IN ${LIVE_SALE_STATUSES_SQL} LIMIT 1`
     )
     .bind(bookingId, shopId)
     .first<{ id: string }>();
@@ -85,7 +90,7 @@ export function liveSaleGuardStatement(db: D1Database, shopId: string, bookingId
   return db
     .prepare(
       `UPDATE sales SET status = NULL
-       WHERE booking_id = ? AND shop_id = ? AND status IN ('pending','completed','refunded','disputed')`
+       WHERE booking_id = ? AND shop_id = ? AND status IN ${LIVE_SALE_STATUSES_SQL}`
     )
     .bind(bookingId, shopId);
 }

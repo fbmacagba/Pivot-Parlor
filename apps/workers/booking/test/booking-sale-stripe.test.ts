@@ -250,6 +250,10 @@ async function stockQty(shop: string, product: string): Promise<number> {
   return Number(row?.quantity ?? 0);
 }
 
+async function dedupeRow(eventId: string): Promise<unknown> {
+  return env.DB.prepare("SELECT id FROM processed_stripe_events WHERE id = ?").bind(eventId).first();
+}
+
 /** The webhook's latest outcome entry for the sale. */
 async function webhookOutcome(saleId: string) {
   const row = await env.DB.prepare(
@@ -270,14 +274,19 @@ async function webhookOutcome(saleId: string) {
   return row!;
 }
 
-/** Records Stripe calls ("METHOD /path" plus the form body); `answer` may reply in Stripe's place. */
+/** Records Stripe calls ("METHOD /path", the form body and the
+ *  Idempotency-Key); `answer` may reply in Stripe's place. */
 function spyStripe(answer: (url: string) => Response | null = () => null) {
-  const calls: Array<{ call: string; body: string }> = [];
+  const calls: Array<{ call: string; body: string; idem: string | null }> = [];
   const real = globalThis.fetch;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = input instanceof Request ? input.url : String(input);
     if (url.startsWith("https://api.stripe.com/")) {
-      calls.push({ call: `${init?.method ?? "GET"} ${new URL(url).pathname}`, body: String(init?.body ?? "") });
+      calls.push({
+        call: `${init?.method ?? "GET"} ${new URL(url).pathname}`,
+        body: String(init?.body ?? ""),
+        idem: new Headers(init?.headers).get("Idempotency-Key"),
+      });
       const forced = answer(url);
       if (forced) return forced;
     }
@@ -444,6 +453,44 @@ describe("Take payment on a booking by Stripe QR", () => {
     form = lastCheckout(calls);
     expect(form.get("line_items[0][price_data][unit_amount]")).toBe("2500");
     expect(form.get("payment_intent_data[application_fee_amount]")).toBe("250");
+  });
+
+  it("a balance that is only a tip sends no application fee", async () => {
+    const t = await setup();
+    // The 2500 deposit's payment already carried the whole 250 commission,
+    // so the 300 tip left to pay owes the platform nothing.
+    const id = await booking(t, { deposit: 2500 });
+    const calls = spyStripe();
+    const sale = await takeQr(t, id, { tip_pence: 300 });
+    expect(sale).toMatchObject({ total_pence: 2800, deposit_credit_pence: 2500, due_now_pence: 300 });
+
+    const form = lastCheckout(calls);
+    expect(form.get("line_items[0][price_data][unit_amount]")).toBe("300");
+    expect(form.has("payment_intent_data[application_fee_amount]")).toBe(false);
+    // Still a destination charge on the shop's account.
+    expect(form.get("payment_intent_data[transfer_data][destination]")).toBe("acct_bss1");
+  });
+
+  it("a counter QR sale still sends its commission as the application fee", async () => {
+    const t = await setup();
+    const calls = spyStripe();
+    const res = await send(
+      new Request(`https://booking.test/booking/shops/${t.shop}/sales`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${t.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tender: "stripe",
+          ...STRIPE_URLS,
+          items: [{ type: "service", serviceId: t.service, quantity: 1, staffId: t.staff }],
+        }),
+      })
+    );
+    expect(res.status).toBe(200);
+    const form = lastCheckout(calls);
+    expect(form.get("line_items[0][price_data][unit_amount]")).toBe("2500");
+    expect(form.get("payment_intent_data[application_fee_amount]")).toBe(String(COMMISSION_ON_2500));
+    expect(form.get("payment_intent_data[transfer_data][destination]")).toBe("acct_bss1");
+    expect(form.has("metadata[bookingId]")).toBe(false);
   });
 
   it("the payment landing completes the sale and the booking", async () => {
@@ -797,6 +844,45 @@ describe("a QR payment that lands on a booking no longer open", () => {
       expect(again, depositStatus).toMatchObject({ deposit_credit_pence: 0, due_now_pence: 2500 });
       vi.restoreAllMocks();
     }
+  });
+
+  it("a refund Stripe fails once answers 500, and the redelivery finishes the same refund", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const sale = await takeQr(t, id);
+    await env.DB.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").bind(id).run();
+    const before = await bookingSnapshot(id);
+    let failures = 1;
+    const calls = spyStripe((url) => {
+      if (!url.endsWith("/v1/refunds") || failures === 0) return null;
+      failures--;
+      return Response.json({ error: { message: "stripe down" } }, { status: 500 });
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const event = evtId();
+
+    expect((await paid(t, sale.id, id, event)).status).toBe(500);
+    // Released, so Stripe's retry is processed rather than taken as a duplicate.
+    expect(await dedupeRow(event)).toBeNull();
+    // The void and the owed refund's record stand; the refund has no id yet.
+    expect((await saleRow(sale.id))?.status).toBe("voided");
+    expect(await refundTxs(sale.id)).toEqual([{ amount_pence: 1250, status: "pending", stripe_id: null }]);
+    expect(await bookingSnapshot(id)).toEqual(before);
+    expect(refundCalls(calls)).toHaveLength(1);
+    const failed = await webhookOutcome(sale.id);
+    expect(failed).toMatchObject({ shop_id: t.shop, entity_type: "sale", outcome: "failed" });
+    expect(JSON.parse(failed.details_json)).toMatchObject({ booking_completed: false, sale_refund_owed: true });
+
+    expect((await paid(t, sale.id, id, event)).status).toBe(200);
+    const refunds = calls.filter((c) => c.call === "POST /v1/refunds");
+    // The failed call and the retry: the same refund, under the same key.
+    expect(refunds.map((c) => c.idem)).toEqual([`void-refund:${sale.id}`, `void-refund:${sale.id}`]);
+    expect(new URLSearchParams(refunds[1]!.body).get("amount")).toBe("1250");
+    expect(await refundTxs(sale.id)).toEqual([
+      { amount_pence: 1250, status: "pending", stripe_id: `re_idem_void-refund:${sale.id}` },
+    ]);
+    expect((await saleRow(sale.id))?.status).toBe("voided");
+    expect(await bookingSnapshot(id)).toEqual(before);
   });
 });
 
