@@ -28,6 +28,7 @@ import {
   reinstateCancelledIfFree,
 } from "../db/queries.js";
 import { bookingInterval } from "../lib/bookingTimes.js";
+import { isE2eDeposit } from "../lib/e2e.js";
 
 const r = new Hono<{ Bindings: Env }>();
 
@@ -1141,6 +1142,18 @@ r.post("/:shopId/bookings/:bookingId/cancel", async (c) => {
     if ((depClaim.meta?.changes ?? 0) === 1) {
       let refundId = "";
       try {
+        if (isE2eDeposit(c.env, piId!)) {
+          // Staging only (lib/e2e.ts): a made-up test deposit. Stripe is not
+          // called, and no charge.refunded webhook will follow, so the
+          // deposit is marked refunded here as that webhook would.
+          refundId = `re_e2e_${crypto.randomUUID().replace(/-/g, "")}`;
+          await db
+            .prepare(
+              "UPDATE bw_transactions SET status = 'refunded' WHERE booking_id = ? AND type = 'deposit' AND status = 'captured'"
+            )
+            .bind(bookingId)
+            .run();
+        } else {
         const refund = await createRefund({
           secret: c.env.STRIPE_SECRET_KEY,
           paymentIntentId: piId!,
@@ -1149,6 +1162,7 @@ r.post("/:shopId/bookings/:bookingId/cancel", async (c) => {
           idempotencyKey: `deposit-refund:${bookingId}`,
         });
         refundId = refund.id;
+        }
       } catch (err) {
         reportError("booking.deposit_cancel_refund", err, { shopId, bookingId });
         // Restore the claimed deposit and the open status; the deterministic

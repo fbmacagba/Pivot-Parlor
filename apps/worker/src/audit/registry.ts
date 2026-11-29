@@ -105,6 +105,7 @@ export const ROUTE_AUDIT: Record<string, AuditDeclaration> = {
   "POST /api/shops/:shopId/refund-requests": { exempt: "forwards to the booking worker, which records the request itself; the evidence file stored here is named on that entry and removed when the request is refused" },
   "POST /api/shops/:shopId/refund-requests/:requestId/evidence": { exempt: "forwards to the booking worker, which records the attachment itself; the file stored here is removed when the attachment is refused" },
   "POST /api/shops/:shopId/refund-requests/:requestId/decline": { exempt: "pure proxy to the booking worker, which records the change itself" },
+  "POST /api/shops/:shopId/e2e/paid-deposit-booking": { exempt: "end-to-end test fixture: answers 404 unless E2E_FIXTURES is on, which only staging sets, and then only for a developer on an e2e- shop" },
 };
 
 export const CRON_AUDIT: Record<string, AuditDeclaration> = {

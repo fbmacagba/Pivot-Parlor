@@ -16,7 +16,7 @@ import { expect, test } from "./fixtures";
  *     approve it. Once they add evidence, they can.
  *
  * Deposit refunds (the booking page, and the shop cancelling) need a paid
- * deposit and are covered by the booking worker's own tests, not here.
+ * deposit: see deposit-refunds.spec.ts.
  *
  * Requires DEV_PASSWORD and API_BASE (the staging API worker; set in e2e.yml).
  */
