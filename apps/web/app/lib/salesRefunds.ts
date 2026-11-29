@@ -32,6 +32,8 @@ export interface SaleRow {
   discount_pence: number;
   tip_pence: number;
   total_pence: number;
+  /** Optional so a list from an older API still reads; absent means 0. */
+  deposit_credit_pence?: number;
   tender_type: string;
   status: string;
   created_at: string;
@@ -59,6 +61,7 @@ export interface SaleReturn {
 
 export interface SaleDetail extends SaleRow {
   refunded_pence: number;
+  deposit_note?: "credited" | "refunded" | "disputed" | "none";
   items: SaleItem[];
   returns: SaleReturn[];
 }

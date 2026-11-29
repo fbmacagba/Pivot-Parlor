@@ -457,7 +457,7 @@ r.get("/:shopId/sales", async (c) => {
   const rows = await db
     .prepare(
       `SELECT id, booking_id, staff_id, customer_name, subtotal_pence, discount_pence, tip_pence,
-              total_pence, refunded_pence, tender_type, status, created_at, completed_at
+              total_pence, deposit_credit_pence, refunded_pence, tender_type, status, created_at, completed_at
        FROM sales
        WHERE shop_id = ? AND ${shopDaySql("created_at")}
        ORDER BY created_at DESC
@@ -520,7 +520,23 @@ r.get("/:shopId/sales/:saleId", async (c) => {
     )
     .bind(saleId)
     .all();
-  return c.json({ success: true, data: { ...sale, items: d1Rows(items), returns: d1Rows(returns) } });
+  // What became of the deposit this sale credited, read from the booking's
+  // deposit transaction (its sale_id is NULL on purpose).
+  let depositNote: "credited" | "refunded" | "disputed" | "none" = "none";
+  if (Number(sale.deposit_credit_pence ?? 0) > 0 && sale.booking_id) {
+    const tx = await db
+      .prepare(
+        "SELECT status FROM bw_transactions WHERE booking_id = ? AND shop_id = ? AND type = 'deposit' ORDER BY created_at DESC, rowid DESC LIMIT 1"
+      )
+      .bind(sale.booking_id, shopId)
+      .first<{ status: string }>();
+    if (tx?.status === "captured") depositNote = "credited";
+    else if (tx?.status === "refunded" || tx?.status === "disputed") depositNote = tx.status;
+  }
+  return c.json({
+    success: true,
+    data: { ...sale, deposit_note: depositNote, items: d1Rows(items), returns: d1Rows(returns) },
+  });
 });
 
 // ─── POST /:shopId/sales/:saleId/refund — per-line returns (WS-3 Phase 2) ─────

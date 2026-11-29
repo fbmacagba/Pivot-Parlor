@@ -116,6 +116,25 @@ export function RefundPanel({ shopId, detail, closeHref, reviewHref, requestPend
         </p>
       )}
 
+      {(detail.deposit_credit_pence ?? 0) > 0 && (
+        <dl className="mb-4 space-y-1 text-xs text-white/70">
+          <div className="flex justify-between gap-4">
+            <dt>
+              {detail.deposit_note === "refunded"
+                ? "Deposit refunded"
+                : detail.deposit_note === "disputed"
+                  ? "Deposit disputed"
+                  : "Deposit already paid"}
+            </dt>
+            <dd>-{formatPence(detail.deposit_credit_pence ?? 0)}</dd>
+          </div>
+          <div className="flex justify-between gap-4 font-semibold text-white">
+            <dt>Paid at the till</dt>
+            <dd>{formatPence(detail.total_pence - (detail.deposit_credit_pence ?? 0))}</dd>
+          </div>
+        </dl>
+      )}
+
       {detail.returns.length > 0 && (
         <ul className="mb-4 space-y-1 text-xs text-white/60">
           {detail.returns.map((r) => (

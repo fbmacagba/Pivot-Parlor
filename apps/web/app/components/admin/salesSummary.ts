@@ -5,6 +5,8 @@
 
 export interface SummarySale {
   total_pence: number;
+  /** Paid earlier as a booking deposit; the till took only the rest. */
+  deposit_credit_pence?: number;
   tender_type: string;
   status: string;
   /** Present only when the sales list sends it; the summary says when it does not. */
@@ -38,10 +40,11 @@ export function summariseSales(sales: SummarySale[]): DaySummary {
   for (const sale of sales) {
     if (!TAKEN.has(sale.status)) continue;
     count += 1;
-    gross += sale.total_pence;
+    const taken = sale.total_pence - (sale.deposit_credit_pence ?? 0);
+    gross += taken;
     const row = tenders.get(sale.tender_type) ?? { tender: sale.tender_type, count: 0, gross_pence: 0 };
     row.count += 1;
-    row.gross_pence += sale.total_pence;
+    row.gross_pence += taken;
     tenders.set(sale.tender_type, row);
     if (refunds !== null) {
       refunds = typeof sale.refunded_pence === "number" ? refunds + sale.refunded_pence : null;

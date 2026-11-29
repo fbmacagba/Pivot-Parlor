@@ -593,3 +593,49 @@ function racingFlip(competitor: () => Promise<unknown>): unknown {
   });
   return { ...env, DB: db };
 }
+
+describe("GET sales list and detail for a booking sale", () => {
+  async function get(t: Till, path: string) {
+    const res = await dispatch("GET", `/booking/shops/${t.shop}/sales${path}`, {
+      headers: { Authorization: `Bearer ${t.token}` },
+    });
+    return { status: res.status, json: (await res.json()) as { data: Record<string, unknown> & Array<Record<string, unknown>> } };
+  }
+
+  it("the list and the detail carry deposit_credit_pence; a credited deposit reads credited", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const sale = await takeOk(t, id);
+    const list = await get(t, "");
+    expect(list.status).toBe(200);
+    expect(list.json.data.find((r) => r.id === sale.id)).toMatchObject({ deposit_credit_pence: 1250, total_pence: 2500 });
+    const detail = await get(t, `/${sale.id}`);
+    expect(detail.json.data).toMatchObject({ deposit_credit_pence: 1250, deposit_note: "credited" });
+  });
+
+  it("a counter sale reads credit 0 and note none", async () => {
+    const t = await setup();
+    const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
+    const sale = await takeOk(t, undefined, { items: [{ type: "product", productId: product, quantity: 1 }] });
+    const list = await get(t, "");
+    expect(list.json.data.find((r) => r.id === sale.id)).toMatchObject({ deposit_credit_pence: 0 });
+    expect((await get(t, `/${sale.id}`)).json.data).toMatchObject({ deposit_credit_pence: 0, deposit_note: "none" });
+  });
+
+  it.each(["refunded", "disputed"])("a credited sale whose deposit later became %s says so", async (status) => {
+    const t = await setup();
+    const id = await booking(t);
+    const sale = await takeOk(t, id);
+    await env.DB.prepare("UPDATE bw_transactions SET status = ? WHERE booking_id = ? AND type = 'deposit'")
+      .bind(status, id)
+      .run();
+    expect((await get(t, `/${sale.id}`)).json.data).toMatchObject({ deposit_credit_pence: 1250, deposit_note: status });
+  });
+
+  it("a sale made when the deposit was already refunded has credit 0 and note none", async () => {
+    const t = await setup();
+    const id = await booking(t, { txStatus: "refunded" });
+    const sale = await takeOk(t, id);
+    expect((await get(t, `/${sale.id}`)).json.data).toMatchObject({ deposit_credit_pence: 0, deposit_note: "none" });
+  });
+});

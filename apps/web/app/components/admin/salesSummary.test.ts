@@ -22,6 +22,23 @@ describe("summariseSales", () => {
     });
   });
 
+  it("a booking sale counts only the money taken at the till", () => {
+    const summary = summariseSales([
+      { total_pence: 2500, deposit_credit_pence: 1250, tender_type: "cash", status: "completed", refunded_pence: 0 },
+    ]);
+    expect(summary.gross_pence).toBe(1250);
+    expect(summary.by_tender).toEqual([{ tender: "cash", count: 1, gross_pence: 1250 }]);
+  });
+
+  it("a counter sale is counted whole", () => {
+    const summary = summariseSales([
+      { total_pence: 1000, deposit_credit_pence: 0, tender_type: "cash", status: "completed", refunded_pence: 0 },
+      { total_pence: 700, tender_type: "cash", status: "completed", refunded_pence: 0 },
+    ]);
+    expect(summary.gross_pence).toBe(1700);
+    expect(summary.by_tender).toEqual([{ tender: "cash", count: 2, gross_pence: 1700 }]);
+  });
+
   it("gives no refund or net figure when a sale came without its refunded amount", () => {
     const summary = summariseSales([
       { total_pence: 2500, tender_type: "cash", status: "completed", refunded_pence: 0 },
