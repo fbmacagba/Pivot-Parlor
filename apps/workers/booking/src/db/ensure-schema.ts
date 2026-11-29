@@ -33,6 +33,7 @@ const REQUIRED: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [
     ],
   ],
   ["services", ["service_type"]],
+  ["sales", ["deposit_credit_pence"]],
   ["bw_availability", []],
   ["bw_business_days", []],
   ["bw_transactions", ["amount_pence"]],

@@ -32,6 +32,21 @@ describe("assertBookingSchema", () => {
   });
 });
 
+describe("sales.deposit_credit_pence", () => {
+  it("requires sales.deposit_credit_pence", async () => {
+    const { results } = await env.DB.prepare("PRAGMA table_info(sales)").all<{
+      name: string;
+      notnull: number;
+      dflt_value: string | null;
+    }>();
+    const col = results.find((c) => c.name === "deposit_credit_pence");
+    expect(col).toBeDefined();
+    expect(col?.notnull).toBe(1);
+    expect(String(col?.dflt_value)).toBe("0");
+    await expect(assertBookingSchema(env.DB)).resolves.toBeUndefined();
+  });
+});
+
 describe("assertNotNullColumn", () => {
   it("throws when the column allows NULL, passes when it is NOT NULL", async () => {
     await env.DB.prepare("CREATE TABLE t_nn_bad (status TEXT)").run();

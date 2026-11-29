@@ -503,6 +503,7 @@
         "created_at": "text not null default(datetime('now'))",
         "customer_email": "text",
         "customer_name": "text",
+        "deposit_credit_pence": "integer not null default 0",
         "discount_pence": "integer not null default 0",
         "id": "text primary key",
         "note": "text",
