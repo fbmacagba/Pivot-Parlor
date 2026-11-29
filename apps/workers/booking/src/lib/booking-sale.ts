@@ -13,6 +13,8 @@ export const ALREADY_PAID_MESSAGE = "A payment for this booking is already recor
 export const LEGACY_HOLD_MESSAGE =
   "This booking holds a card hold from the old deposit flow. Complete it with Mark as completed.";
 
+export const DEPOSIT_NEEDS_CHECKING = "This booking's deposit record needs checking before payment can be taken.";
+
 export type DepositNote = "none" | "credited" | "refunded" | "disputed";
 
 export interface BookingQuote {
@@ -97,6 +99,13 @@ export async function quoteBookingSale(db: D1Database, shopId: string, bookingId
 
   if (state?.stripe_payment_intent_id && !state.deposit_paid_at && depositTx?.status === "pending") {
     return refuse(400, LEGACY_HOLD_MESSAGE);
+  }
+
+  // The booking says the deposit was paid but its transaction does not agree:
+  // quoting full price would overcharge, so a person must look at it first.
+  const txStatus = depositTx?.status;
+  if (state?.deposit_paid_at && txStatus !== "captured" && txStatus !== "refunded" && txStatus !== "disputed") {
+    return refuse(409, DEPOSIT_NEEDS_CHECKING);
   }
 
   let depositNote: DepositNote = "none";

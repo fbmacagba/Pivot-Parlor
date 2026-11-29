@@ -8,6 +8,7 @@ import { dispatch } from "./request";
 import { seedService, seedShop, seedStaff, tokenFor } from "./helpers";
 import {
   ALREADY_PAID_MESSAGE,
+  DEPOSIT_NEEDS_CHECKING,
   LEGACY_HOLD_MESSAGE,
   NOT_FOUND_MESSAGE,
   NOT_OPEN_MESSAGE,
@@ -29,7 +30,8 @@ let slot = 0;
 
 interface Opts {
   status?: string;
-  deposit?: "paid" | "none" | "legacy";
+  deposit?: "paid" | "none" | "legacy" | "unpaid";
+  noTx?: boolean;
   txStatus?: string;
   startTime?: string;
 }
@@ -56,6 +58,7 @@ async function booking(s: Seed, o: Opts = {}): Promise<string> {
   )
     .bind(id, s.shop, deposit === "legacy" ? `pi_hold_${id.slice(0, 8)}` : null)
     .run();
+  if (o.noTx) return id;
   await env.DB.prepare(
     `INSERT INTO bw_transactions (id, booking_id, shop_id, type, amount_pence, status, stripe_id)
      VALUES (?, ?, ?, 'deposit', 1250, ?, ?)`
@@ -173,6 +176,30 @@ describe("quoteBookingSale", () => {
     const id = await booking(s);
     await sale(s, id, "voided");
     expect((await quoteBookingSale(env.DB, s.shop, id)).ok).toBe(true);
+  });
+
+  it("a deposit marked paid whose transaction is still pending is refused", async () => {
+    const s = await setup();
+    for (const txStatus of ["pending", "cancelled"]) {
+      const r = await quoteBookingSale(env.DB, s.shop, await booking(s, { txStatus }));
+      expect(r, txStatus).toEqual({ ok: false, status: 409, error: DEPOSIT_NEEDS_CHECKING });
+    }
+    expect(DEPOSIT_NEEDS_CHECKING).toBe("This booking's deposit record needs checking before payment can be taken.");
+  });
+
+  it("a deposit marked paid with no transaction is refused", async () => {
+    const s = await setup();
+    const r = await quoteBookingSale(env.DB, s.shop, await booking(s, { noTx: true }));
+    expect(r).toEqual({ ok: false, status: 409, error: DEPOSIT_NEEDS_CHECKING });
+  });
+
+  it("an unpaid flag with a captured transaction quotes no credit", async () => {
+    const s = await setup();
+    const r = await quoteBookingSale(env.DB, s.shop, await booking(s, { deposit: "unpaid", txStatus: "captured" }));
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.quote.depositNote).toBe("none");
+    expect(r.quote.depositCreditPence).toBe(0);
   });
 
   it("a legacy card hold is refused", async () => {
