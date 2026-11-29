@@ -31,6 +31,13 @@ export default defineConfig({
           if (path === "/v1/payment_intents" && request.method === "POST") {
             return Response.json({ id: `pi_idem_${idem}`, client_secret: "cs_test", latest_charge: "ch_test" });
           }
+          // Retrieve a PaymentIntent: one the fake never made carries no
+          // metadata, so it reads as "not a sale or booking of ours". Tests
+          // that need a payment with metadata answer this themselves.
+          const retrieve = path.match(/^\/v1\/payment_intents\/([^/]+)$/);
+          if (retrieve && request.method === "GET") {
+            return Response.json({ id: decodeURIComponent(retrieve[1]!), metadata: {} });
+          }
           const capture = path.match(/^\/v1\/payment_intents\/([^/]+)\/capture$/);
           if (capture) {
             const piId = decodeURIComponent(capture[1]!);

@@ -14,7 +14,10 @@
  *                                  balance PI; a deposit that lands on a
  *                                  cancelled booking is refunded
  *   charge.refunded              → tx + ledger → refunded
- *   charge.dispute.created       → tx + ledger → disputed
+ *   charge.dispute.created       → tx + ledger → disputed; one that arrives
+ *                                  before payment_intent.succeeded is placed
+ *                                  from the PI's metadata, and one that cannot
+ *                                  be placed is refused (500) so Stripe retries
  *
  * Every event id is recorded in processed_stripe_events (INSERT OR IGNORE);
  * a redelivery is acknowledged without re-applying side effects.
@@ -24,7 +27,12 @@ import { calculateCommissionPence } from "@repo/utils";
 import { AuditWriteError } from "@repo/audit";
 import type { Env } from "../types.js";
 import { auditFor, auditRefused, statusOutcome, SYSTEM_ACTOR } from "../audit/context.js";
-import { createRefund, isStripeErrorCode, verifyStripeSignature } from "../lib/stripe.js";
+import {
+  createRefund,
+  getPaymentIntentMetadata,
+  isStripeErrorCode,
+  verifyStripeSignature,
+} from "../lib/stripe.js";
 import { voidSale } from "../lib/sale-void.js";
 import { runBookingSideEffects } from "../services/booking-side-effects.js";
 import { reportError } from "../services/report-error.js";
@@ -73,11 +81,78 @@ async function markTransactionsByStripeId(
     )
     .bind(stripeId)
     .first<{ booking_id: string | null; sale_id: string | null }>();
+  // A dispute outranks a capture: Stripe can deliver payment_intent.succeeded
+  // after charge.dispute.created, and that must not read as an ordinary paid
+  // payment again.
+  const keepDispute = status === "captured" ? " AND status != 'disputed'" : "";
   await db
-    .prepare("UPDATE bw_transactions SET status = ? WHERE stripe_id = ?")
+    .prepare(`UPDATE bw_transactions SET status = ? WHERE stripe_id = ?${keepDispute}`)
     .bind(status, stripeId)
     .run();
   return { bookingId: tx?.booking_id ?? null, saleId: tx?.sale_id ?? null };
+}
+
+/**
+ * Place a dispute whose PaymentIntent no stored row holds yet. A Checkout
+ * payment (till QR sale, booking deposit) only learns its PI id when
+ * payment_intent.succeeded is processed, and Stripe can deliver the dispute
+ * first. The PI's own metadata, set when the payment was created, names the
+ * sale or booking; its rows are marked disputed and pointed at the PI so the
+ * late "succeeded" finds them and leaves them alone.
+ *
+ * Throws when Stripe cannot be asked, or when the payment names a sale or
+ * booking the records do not hold: the handler answers 500 and Stripe sends
+ * the dispute again. A payment that names neither is not this worker's
+ * (the platform's setup fee, say): logged, then acknowledged.
+ */
+async function placeEarlyDispute(
+  secret: string,
+  db: Env["DB"],
+  piId: string,
+  eventId: string,
+): Promise<{ bookingId: string | null; saleId: string | null }> {
+  const metadata = await getPaymentIntentMetadata(secret, piId);
+  const saleId = typeof metadata.saleId === "string" && metadata.saleId ? metadata.saleId : null;
+  const bookingId =
+    typeof metadata.bookingId === "string" && metadata.bookingId ? metadata.bookingId : null;
+  if (saleId) {
+    if (!(await shopOfSale(db, saleId))) {
+      throw new Error("A dispute names a sale that is not in the records");
+    }
+    await db.batch([
+      db
+        .prepare(
+          "UPDATE bw_transactions SET status = 'disputed', stripe_id = ? WHERE sale_id = ? AND type != 'refund'",
+        )
+        .bind(piId, saleId),
+      db
+        .prepare(
+          "UPDATE sales SET stripe_payment_intent_id = ? WHERE id = ? AND stripe_payment_intent_id IS NULL",
+        )
+        .bind(piId, saleId),
+    ]);
+    return { saleId, bookingId: null };
+  }
+  if (bookingId) {
+    if (!(await shopOfBooking(db, bookingId))) {
+      throw new Error("A dispute names a booking that is not in the records");
+    }
+    if (metadata.type === "booking_deposit") {
+      await db
+        .prepare(
+          "UPDATE bw_transactions SET status = 'disputed', stripe_id = ? WHERE booking_id = ? AND type = 'deposit' AND sale_id IS NULL",
+        )
+        .bind(piId, bookingId)
+        .run();
+    }
+    return { saleId: null, bookingId };
+  }
+  reportError(
+    "webhook.stripe_dispute_unplaced",
+    new Error("A dispute names neither a sale nor a booking"),
+    { eventId },
+  );
+  return { saleId: null, bookingId: null };
 }
 
 /**
@@ -910,7 +985,10 @@ r.post("/stripe", async (c) => {
         case "charge.dispute.created": {
           const piId = String(obj.payment_intent ?? "");
           if (!piId) break;
-          const marked = await markTransactionsByStripeId(db, piId, "disputed");
+          let marked = await markTransactionsByStripeId(db, piId, "disputed");
+          if (!marked.saleId && !marked.bookingId) {
+            marked = await placeEarlyDispute(c.env.STRIPE_SECRET_KEY, db, piId, event.id);
+          }
           if (marked.saleId) await setSaleStatus(db, marked.saleId, "disputed");
           if (marked.bookingId)
             await setLedgerStatus(db, marked.bookingId, null, "disputed");
