@@ -547,6 +547,12 @@ type RefundSaleItemRow = {
   quantity: number; returned_quantity: number; unit_price_pence: number;
   line_total_pence: number; staff_id: string | null;
 };
+/** What the till took for each part of a booking sale, in sale-value terms:
+ *  the most each part can ever refund. */
+export interface TillParts {
+  servicesPence: number;
+  retailPence: number;
+}
 export type PricedSaleRefund =
   | {
       ok: true;
@@ -560,8 +566,48 @@ export type PricedSaleRefund =
       commissionRate: number;
       retailCommissionRate: number;
       commissionBearer: string;
+      /** Set for a sale that credited a deposit; null for any other. */
+      tillParts: TillParts | null;
     }
   | { ok: false; error: string; status: 400 | 404 };
+
+/** The refunds recorded so far on one part of sale ?1 in shop ?2: its
+ *  `service` lines, or its other (product) lines. Read from the returns' own
+ *  line records. Every stored return counts, as in refunded_pence: a Stripe
+ *  refund that failed deletes its record. */
+function refundedPartSql(part: "services" | "retail"): string {
+  return `(SELECT COALESCE(SUM(ri.refund_pence), 0)
+             FROM sale_return_items ri
+             JOIN sale_returns sr ON sr.id = ri.return_id
+             JOIN sale_items si ON si.id = ri.sale_item_id
+            WHERE sr.sale_id = ?1 AND sr.shop_id = ?2 AND si.item_type ${part === "services" ? "=" : "!="} 'service')`;
+}
+
+async function refundedByPart(db: D1Database, shopId: string, saleId: string): Promise<TillParts> {
+  const row = await db
+    .prepare(`SELECT ${refundedPartSql("services")} AS services, ${refundedPartSql("retail")} AS retail`)
+    .bind(saleId, shopId)
+    .first<{ services: number; retail: number }>();
+  return { servicesPence: Number(row?.services ?? 0), retailPence: Number(row?.retail ?? 0) };
+}
+
+/** Take one part's priced lines down, first line first, until they sum to
+ *  `toPence`, so each line records its share of what actually comes back. No
+ *  line goes below 0. */
+function trimPart(
+  priced: Array<{ item: { item_type: string }; refundPence: number }>,
+  services: boolean,
+  toPence: number
+): void {
+  const mine = priced.filter((p) => (p.item.item_type === "service") === services);
+  let excess = mine.reduce((sum, p) => sum + p.refundPence, 0) - toPence;
+  for (const p of mine) {
+    if (excess <= 0) break;
+    const cut = Math.min(excess, p.refundPence);
+    p.refundPence -= cut;
+    excess -= cut;
+  }
+}
 
 /**
  * Validate and price a refund of `linesIn` on a sale, changing nothing. One
@@ -627,6 +673,9 @@ export async function priceSaleRefund(
   }> = [];
   let refundServicesPence = 0;
   let refundRetailPence = 0;
+  // A line's share of the sale-level discount, pro-rata.
+  const discountShare = (lineTotalPence: number): number =>
+    sale.subtotal_pence > 0 ? Math.round((sale.discount_pence * lineTotalPence) / sale.subtotal_pence) : 0;
   for (const line of linesIn) {
     const item = line.sale_item_id ? itemById.get(line.sale_item_id) : undefined;
     if (!item) return { ok: false, error: "Unknown sale item", status: 400 };
@@ -636,11 +685,7 @@ export async function priceSaleRefund(
     if (!Number.isInteger(qty) || qty < 1 || qty > item.quantity - item.returned_quantity) {
       return { ok: false, error: `Invalid quantity: ${item.quantity - item.returned_quantity} returnable on that line`, status: 400 };
     }
-    const discountShare =
-      sale.subtotal_pence > 0
-        ? Math.round((sale.discount_pence * item.line_total_pence) / sale.subtotal_pence)
-        : 0;
-    const refundPence = Math.round(((item.line_total_pence - discountShare) * qty) / item.quantity);
+    const refundPence = Math.round(((item.line_total_pence - discountShare(item.line_total_pence)) * qty) / item.quantity);
     if (item.item_type === "service") refundServicesPence += refundPence;
     else refundRetailPence += refundPence;
     priced.push({
@@ -651,23 +696,55 @@ export async function priceSaleRefund(
     });
   }
 
-  // A booking sale's deposit was paid online, so it is not the till's to give
-  // back: the cap is what was taken at the till, in the same sale-value terms
-  // refunded_pence uses (tip and customer fee excluded).
-  const pricedPence = refundServicesPence + refundRetailPence;
   const depositCreditPence = Number(sale.deposit_credit_pence);
-  const refundable = sale.subtotal_pence - sale.discount_pence - depositCreditPence - sale.refunded_pence;
-  const refundPence = Math.min(pricedPence, Math.max(0, refundable));
+  let refundPence: number;
+  let tillParts: TillParts | null = null;
+  if (depositCreditPence > 0) {
+    // A booking sale. Its deposit was paid online, so it is not the till's to
+    // give back. The deposit is credited against the services first (its own
+    // application fee was taken at the service rate), then the products, in
+    // the sale-value terms refunded_pence uses (tip and customer fee
+    // excluded). Each part then refunds at most what the till took for it,
+    // whatever the order of the refunds, and the commission reversed is on
+    // the money that actually comes back.
+    let servicesValue = 0;
+    let retailValue = 0;
+    for (const item of itemRows.results ?? []) {
+      const value = item.line_total_pence - discountShare(item.line_total_pence);
+      if (item.item_type === "service") servicesValue += value;
+      else retailValue += value;
+    }
+    const serviceCredit = Math.min(depositCreditPence, servicesValue);
+    tillParts = {
+      servicesPence: Math.max(0, servicesValue - serviceCredit),
+      retailPence: Math.max(0, retailValue - (depositCreditPence - serviceCredit)),
+    };
+    const done = await refundedByPart(db, shopId, saleId);
+    refundServicesPence = Math.min(refundServicesPence, Math.max(0, tillParts.servicesPence - done.servicesPence));
+    refundRetailPence = Math.min(refundRetailPence, Math.max(0, tillParts.retailPence - done.retailPence));
+    // The whole till part bounds the sum too, as the refund's guard does:
+    // refunded_pence also counts money refunded without lines (a Stripe
+    // dashboard refund), and the parts' rounding can sit a penny above it.
+    // Any excess comes off the services first.
+    const excess =
+      refundServicesPence +
+      refundRetailPence -
+      Math.max(0, sale.subtotal_pence - sale.discount_pence - depositCreditPence - sale.refunded_pence);
+    if (excess > 0) {
+      const fromServices = Math.min(excess, refundServicesPence);
+      refundServicesPence -= fromServices;
+      refundRetailPence -= excess - fromServices;
+    }
+    trimPart(priced, true, refundServicesPence);
+    trimPart(priced, false, refundRetailPence);
+    refundPence = refundServicesPence + refundRetailPence;
+  } else {
+    // A sale that credited no deposit is priced exactly as before.
+    const refundable = sale.subtotal_pence - sale.discount_pence - sale.refunded_pence;
+    refundPence = Math.min(refundServicesPence + refundRetailPence, Math.max(0, refundable));
+  }
   if (refundPence <= 0) {
     return { ok: false, error: "Nothing left to refund on this sale", status: 400 };
-  }
-  // When the cap cuts a booking sale's refund short, the commission reversed
-  // follows the money refunded: services and retail shrink by the same ratio
-  // (integer pence, the remainder to services). Only on a booking sale: a
-  // counter sale's refund (credit 0) is priced exactly as before.
-  if (depositCreditPence > 0 && refundPence < pricedPence) {
-    refundRetailPence = Math.floor((refundRetailPence * refundPence) / pricedPence);
-    refundServicesPence = refundPence - refundRetailPence;
   }
   const commissionReversalPence =
     calculateCommissionPence(refundServicesPence, commissionRate).commission_pence +
@@ -689,6 +766,7 @@ export async function priceSaleRefund(
     commissionRate,
     retailCommissionRate,
     commissionBearer,
+    tillParts,
   };
 }
 
@@ -748,6 +826,7 @@ r.post("/:shopId/sales/:saleId/refund", async (c) => {
     commissionRate,
     retailCommissionRate,
     commissionBearer,
+    tillParts,
   } = pricedRefund;
 
   // Claim the request before any money moves: two approvals of one request
@@ -884,6 +963,23 @@ r.post("/:shopId/sales/:saleId/refund", async (c) => {
     );
     if (restockNow) record.push(...restockStatements(line));
   }
+  // On a booking sale, each part's refunds stay within what the till took for
+  // it (priceSaleRefund's tillParts) as well. A second guard, after this
+  // refund's lines so their own figures count: it writes NULL into the NOT
+  // NULL sales.status unless both parts still fit, so a refund of another line
+  // of the same part that recorded after this one was priced rolls this one
+  // back (409). Sales that credited no deposit have no such statement.
+  if (tillParts) {
+    record.push(
+      db
+        .prepare(
+          `UPDATE sales SET status = NULL
+            WHERE id = ?1 AND shop_id = ?2
+              AND (${refundedPartSql("services")} > ?3 OR ${refundedPartSql("retail")} > ?4)`
+        )
+        .bind(saleId, shopId, tillParts.servicesPence, tillParts.retailPence)
+    );
+  }
   // Compensating ledger row: negative amounts at the sale's snapshot rates.
   // 'pending' matches the sale flow — record-only commission is owed (netted
   // off), Stripe flips to 'transferred' when charge.refunded confirms the fee
@@ -938,9 +1034,19 @@ r.post("/:shopId/sales/:saleId/refund", async (c) => {
         deposit_credit_pence: number;
       }>();
     await db.batch(releaseClaims());
+    // The same two limits the guards hold, read afresh (this refund's own
+    // record rolled back, so it is not in them).
+    let pastAPart = false;
+    if (now && tillParts) {
+      const done = await refundedByPart(db, shopId, saleId);
+      pastAPart =
+        done.servicesPence + refundServicesPence > tillParts.servicesPence ||
+        done.retailPence + refundRetailPence > tillParts.retailPence;
+    }
     if (
       now &&
       (now.status !== "completed" ||
+        pastAPart ||
         Number(now.refunded_pence) + refundPence >
           Number(now.subtotal_pence) - Number(now.discount_pence) - Number(now.deposit_credit_pence))
     ) {

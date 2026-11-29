@@ -4,10 +4,13 @@
  * A completed booking sale is refunded, never voided, so a booking is never
  * left completed with a voided sale; an unpaid QR one can still be voided and
  * leaves the booking open. A till refund gives back at most what was taken at
- * the till: the deposit part was paid online, and is refunded in Stripe. When
- * the cap cuts a refund short, the commission reversed follows the money
- * refunded. A refund or dispute of the deposit's own charge marks the deposit
- * and leaves the sale, its money and its commission record as they were.
+ * the till: the deposit part was paid online, and is refunded in Stripe. The
+ * deposit is credited against the sale's services first (then its products,
+ * when it is worth more than the services), so each part refunds what the
+ * till took for it, in any order, and the commission reversed follows. A
+ * refund or dispute of the deposit's own charge marks the deposit and its
+ * booking-only commission rows, and leaves the sale, its money and its
+ * commission record as they were.
  */
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -103,7 +106,7 @@ function post(path: string, token: string, body: unknown, e: unknown = env): Pro
 interface SaleJson {
   success: boolean;
   error?: string;
-  sale: { id: string; status: string; deposit_credit_pence: number; due_now_pence: number };
+  sale: { id: string; status: string; total_pence: number; deposit_credit_pence: number; due_now_pence: number };
 }
 
 /** Ring a sale: on `bookingId` when given (take payment), cash unless told otherwise. */
@@ -214,16 +217,76 @@ async function bookingRow(id: string) {
   return env.DB.prepare("SELECT status FROM bookings WHERE id = ?").bind(id).first<{ status: string }>();
 }
 
-async function itemIds(saleId: string): Promise<{ service: string; products: string[] }> {
+/** The sale's line for a catalogue service or product. */
+async function lineId(saleId: string, catalogueId: string): Promise<string> {
+  const row = await env.DB.prepare(
+    "SELECT id FROM sale_items WHERE sale_id = ?1 AND (service_id = ?2 OR product_id = ?2) LIMIT 1"
+  )
+    .bind(saleId, catalogueId)
+    .first<{ id: string }>();
+  expect(row, `no line for ${catalogueId}`).not.toBeNull();
+  return row!.id;
+}
+
+/** A service at its own price (seedService's are all 2500). */
+async function seedPricedService(shop: string, pricePence: number): Promise<string> {
+  const id = await seedService(shop);
+  await env.DB.prepare("UPDATE services SET price_pence = ? WHERE id = ?").bind(pricePence, id).run();
+  return id;
+}
+
+/** The sale's returns, oldest first. */
+async function returnsOf(saleId: string) {
   const { results } = await env.DB.prepare(
-    "SELECT id, item_type, product_id FROM sale_items WHERE sale_id = ? ORDER BY item_type DESC, product_id"
+    "SELECT refund_pence, commission_reversal_pence FROM sale_returns WHERE sale_id = ? ORDER BY rowid"
   )
     .bind(saleId)
-    .all<{ id: string; item_type: string; product_id: string | null }>();
-  return {
-    service: results.find((r) => r.item_type === "service")?.id ?? "",
-    products: results.filter((r) => r.item_type === "product").map((r) => r.id),
-  };
+    .all<{ refund_pence: number; commission_reversal_pence: number }>();
+  return results;
+}
+
+/** What each returned line recorded: services first, then in the order returned. */
+async function lineRefunds(saleId: string) {
+  const { results } = await env.DB.prepare(
+    `SELECT si.item_type, ri.refund_pence, ri.restocked
+       FROM sale_return_items ri
+       JOIN sale_returns sr ON sr.id = ri.return_id
+       JOIN sale_items si ON si.id = ri.sale_item_id
+      WHERE sr.sale_id = ?
+      ORDER BY si.item_type DESC, ri.rowid`
+  )
+    .bind(saleId)
+    .all<{ item_type: string; refund_pence: number; restocked: number }>();
+  return results;
+}
+
+/** A DB that runs `competitor` just before the refund's record batch (the
+ *  first batch after the return row's INSERT is prepared). */
+function beforeRecordBatch(competitor: () => Promise<unknown>): { db: D1Database; fired: () => boolean } {
+  let sawReturn = false;
+  let fired = false;
+  const db = new Proxy(env.DB, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (sql: string) => {
+          if (/INSERT INTO sale_returns /.test(sql)) sawReturn = true;
+          return target.prepare(sql);
+        };
+      }
+      if (prop === "batch") {
+        return async (stmts: D1PreparedStatement[]) => {
+          if (sawReturn && !fired) {
+            fired = true;
+            await competitor();
+          }
+          return target.batch(stmts);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { db, fired: () => fired };
 }
 
 /** The negative ledger rows a refund wrote, oldest first. */
@@ -353,27 +416,33 @@ describe("voiding a booking sale", () => {
 });
 
 describe("refunding a booking sale at the till", () => {
-  it("a till refund on a booking sale is capped at what was paid at the till", async () => {
+  const SERVICE_ON_1250 = calculateCommissionPence(1250, 0.1).commission_pence;
+  const PRODUCT_ON_1000 = calculateCommissionPence(1000, 0.2).commission_pence;
+
+  it("the service part of a booking sale refunds only what was paid at the till", async () => {
     const t = await setup();
     const id = await booking(t);
     const sale = await ring(t, id);
-    const { service } = await itemIds(sale.id);
+    const service = await lineId(sale.id, t.service);
 
-    // The whole 2500 service line, of which 1250 was the deposit paid online.
+    // The whole 2500 service line. The 1250 deposit paid online is credited
+    // against the service first, so 1250 of it was taken at the till.
     const done = await refund(t, sale.id, [{ sale_item_id: service, quantity: 1 }]);
-    const commission = calculateCommissionPence(1250, 0.1).commission_pence;
     expect(done).toEqual({
       requested_pence: 1250,
       refund_pence: 1250,
       customer_refund_pence: 1250,
-      commission_reversal_pence: commission,
+      commission_reversal_pence: SERVICE_ON_1250,
       status: "completed",
       // The deposit part is still paid: the sale is not refunded in full.
       fully_refunded: false,
     });
     expect(await reversals(sale.id)).toEqual([
-      { services_amount_pence: -1250, retail_amount_pence: 0, commission_amount_pence: -commission, status: "pending" },
+      { services_amount_pence: -1250, retail_amount_pence: 0, commission_amount_pence: -SERVICE_ON_1250, status: "pending" },
     ]);
+    // The return and its line both record what actually came back.
+    expect(await returnsOf(sale.id)).toEqual([{ refund_pence: 1250, commission_reversal_pence: SERVICE_ON_1250 }]);
+    expect(await lineRefunds(sale.id)).toEqual([{ item_type: "service", refund_pence: 1250, restocked: 0 }]);
     expect(await saleRow(sale.id)).toEqual({ status: "completed", refunded_pence: 1250, deposit_credit_pence: 1250 });
     const money = await env.DB.prepare("SELECT amount_pence, status FROM bw_transactions WHERE sale_id = ? AND type = 'refund'")
       .bind(sale.id)
@@ -384,57 +453,272 @@ describe("refunding a booking sale at the till", () => {
     expect(await depositTx(id)).toEqual({ sale_id: null, status: "captured" });
   });
 
-  it("a capped refund across lines reverses commission on the money refunded, split by the same ratio", async () => {
+  it("a product added to a booking sale is refundable in full, before or after the service", async () => {
+    const t = await setup();
+    expect(SERVICE_ON_1250 + PRODUCT_ON_1000).toBe(325);
+    for (const order of [
+      ["service", "product"],
+      ["product", "service"],
+    ] as const) {
+      const label = order.join(" then ");
+      const id = await booking(t);
+      const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
+      const sale = await ring(t, id, { items: [{ type: "product", productId: product, quantity: 1 }] });
+      expect(await stockQty(t.shop, product), label).toBe(4);
+      const line = { service: await lineId(sale.id, t.service), product: await lineId(sale.id, product) };
+      const expected = {
+        service: { refund_pence: 1250, commission_reversal_pence: SERVICE_ON_1250 },
+        product: { refund_pence: 1000, commission_reversal_pence: PRODUCT_ON_1000 },
+      };
+
+      for (const kind of order) {
+        const done = await refund(t, sale.id, [{ sale_item_id: line[kind], quantity: 1 }]);
+        expect(done, `${label}: ${kind}`).toMatchObject(expected[kind]);
+      }
+
+      const rows = await reversals(sale.id);
+      expect(rows.reduce((sum, r) => sum + r.commission_amount_pence, 0), label).toBe(-325);
+      expect(await lineRefunds(sale.id), label).toEqual([
+        { item_type: "service", refund_pence: 1250, restocked: 0 },
+        { item_type: "product", refund_pence: 1000, restocked: 1 },
+      ]);
+      expect(await saleRow(sale.id), label).toMatchObject({ status: "completed", refunded_pence: 2250 });
+      // The product went back on the shelf either way.
+      expect(await stockQty(t.shop, product), label).toBe(5);
+    }
+  });
+
+  it("refunding both lines in one request gives the same totals", async () => {
     const t = await setup();
     const id = await booking(t);
     const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
     const sale = await ring(t, id, { items: [{ type: "product", productId: product, quantity: 1 }] });
     expect(sale.due_now_pence).toBe(2250);
-    const { service, products } = await itemIds(sale.id);
 
-    // Priced at 2500 + 1000, capped at the 2250 paid at the till. Retail gets
-    // floor(1000 * 2250 / 3500) = 642; services take the rest, 1608.
     const done = await refund(t, sale.id, [
-      { sale_item_id: service, quantity: 1 },
-      { sale_item_id: products[0]!, quantity: 1 },
+      { sale_item_id: await lineId(sale.id, t.service), quantity: 1 },
+      { sale_item_id: await lineId(sale.id, product), quantity: 1 },
     ]);
-    const commission =
-      calculateCommissionPence(1608, 0.1).commission_pence + calculateCommissionPence(642, 0.2).commission_pence;
-    expect(done).toMatchObject({ requested_pence: 2250, refund_pence: 2250, commission_reversal_pence: commission });
+    expect(done).toMatchObject({
+      requested_pence: 2250,
+      refund_pence: 2250,
+      commission_reversal_pence: SERVICE_ON_1250 + PRODUCT_ON_1000,
+    });
     expect(await reversals(sale.id)).toEqual([
-      { services_amount_pence: -1608, retail_amount_pence: -642, commission_amount_pence: -commission, status: "pending" },
+      {
+        services_amount_pence: -1250,
+        retail_amount_pence: -1000,
+        commission_amount_pence: -(SERVICE_ON_1250 + PRODUCT_ON_1000),
+        status: "pending",
+      },
+    ]);
+    expect(await lineRefunds(sale.id)).toEqual([
+      { item_type: "service", refund_pence: 1250, restocked: 0 },
+      { item_type: "product", refund_pence: 1000, restocked: 1 },
     ]);
     expect(await saleRow(sale.id)).toMatchObject({ status: "completed", refunded_pence: 2250 });
+    expect(await stockQty(t.shop, product)).toBe(5);
   });
 
-  it("nothing is refundable once the till part is refunded", async () => {
+  it("nothing is refundable on the service once its till part is refunded, while the product still is", async () => {
     const t = await setup();
     const id = await booking(t);
+    const extra = await seedPricedService(t.shop, 1000);
     const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
-    const sale = await ring(t, id, { items: [{ type: "product", productId: product, quantity: 1 }] });
-    const { service, products } = await itemIds(sale.id);
+    // Booked service 2500 + another service 1000 + a product 1000. The 1250
+    // deposit is credited against the services, so 2250 of them and the
+    // whole product were taken at the till.
+    const sale = await ring(t, id, {
+      items: [
+        { type: "service", serviceId: extra, quantity: 1, staffId: t.staff },
+        { type: "product", productId: product, quantity: 1 },
+      ],
+    });
+    expect(sale.due_now_pence).toBe(3250);
+    const booked = await lineId(sale.id, t.service);
+    const extraLine = await lineId(sale.id, extra);
 
-    // The service line takes the whole 2250 paid at the till.
-    const first = await refund(t, sale.id, [{ sale_item_id: service, quantity: 1 }]);
-    expect(first).toMatchObject({ refund_pence: 2250, fully_refunded: false });
+    const first = await refund(t, sale.id, [{ sale_item_id: booked, quantity: 1 }]);
+    expect(first).toMatchObject({
+      refund_pence: 2250,
+      commission_reversal_pence: calculateCommissionPence(2250, 0.1).commission_pence,
+      fully_refunded: false,
+    });
     const after = await saleSnapshot(sale.id);
 
-    // A second refund, of the product, is refused when filed...
-    const filed = await fileRefund(t, sale.id, [{ sale_item_id: products[0]!, quantity: 1 }]);
+    // The other service is refused when filed...
+    const filed = await fileRefund(t, sale.id, [{ sale_item_id: extraLine, quantity: 1 }]);
     expect(filed.status).toBe(400);
     expect(await filed.json()).toEqual({ success: false, error: NOTHING_LEFT });
     // ...and when a waiting request for it is approved.
-    const approved = await post(
-      `/booking/shops/${t.shop}/sales/${sale.id}/refund`,
-      t.token,
-      await saleRefundBody(t.shop, sale.id, [{ sale_item_id: products[0]!, quantity: 1 }])
-    );
+    const waiting = await saleRefundBody(t.shop, sale.id, [{ sale_item_id: extraLine, quantity: 1 }]);
+    const approved = await post(`/booking/shops/${t.shop}/sales/${sale.id}/refund`, t.token, waiting);
     expect(approved.status).toBe(400);
     expect(await approved.json()).toEqual({ success: false, error: NOTHING_LEFT });
-
     expect(await saleSnapshot(sale.id)).toEqual(after);
+    // The owner declines it, so the next request can be filed.
+    const declined = await post(
+      `/booking/shops/${t.shop}/refund-requests/${waiting.refund_request_id}/decline`,
+      t.token,
+      {}
+    );
+    expect(declined.status).toBe(200);
+
+    // The product still comes back in full, and goes back on the shelf.
+    const last = await refund(t, sale.id, [{ sale_item_id: await lineId(sale.id, product), quantity: 1 }]);
+    expect(last).toMatchObject({ refund_pence: 1000, commission_reversal_pence: PRODUCT_ON_1000 });
+    expect(await stockQty(t.shop, product)).toBe(5);
+    expect(await saleRow(sale.id)).toMatchObject({ status: "completed", refunded_pence: 3250 });
+  });
+
+  it("a deposit larger than the service value spills onto the products", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
+    // A 2100 discount on 2500 + 1000: the service is worth 1000 after its
+    // 1500 share, the product 400 after its 600. The 1250 deposit credits the
+    // service's 1000 first and then 250 of the product, so only the product's
+    // last 150 was taken at the till.
+    const sale = await ring(t, id, {
+      discount_pence: 2100,
+      items: [{ type: "product", productId: product, quantity: 1 }],
+    });
+    expect(sale).toMatchObject({ total_pence: 1400, deposit_credit_pence: 1250, due_now_pence: 150 });
+    const service = await lineId(sale.id, t.service);
+
+    const filed = await fileRefund(t, sale.id, [{ sale_item_id: service, quantity: 1 }]);
+    expect(filed.status).toBe(400);
+    expect(await filed.json()).toEqual({ success: false, error: NOTHING_LEFT });
+
+    const done = await refund(t, sale.id, [{ sale_item_id: await lineId(sale.id, product), quantity: 1 }]);
+    const commission = calculateCommissionPence(150, 0.2).commission_pence;
+    expect(done).toMatchObject({ requested_pence: 150, refund_pence: 150, commission_reversal_pence: commission });
+    expect(await reversals(sale.id)).toEqual([
+      { services_amount_pence: 0, retail_amount_pence: -150, commission_amount_pence: -commission, status: "pending" },
+    ]);
+    expect(await lineRefunds(sale.id)).toEqual([{ item_type: "product", refund_pence: 150, restocked: 1 }]);
+    expect(await stockQty(t.shop, product)).toBe(5);
+    expect(await saleRow(sale.id)).toMatchObject({ status: "completed", refunded_pence: 150 });
+
+    // Still nothing on the service.
+    const again = await fileRefund(t, sale.id, [{ sale_item_id: service, quantity: 1 }]);
+    expect(again.status).toBe(400);
+    expect(await again.json()).toEqual({ success: false, error: NOTHING_LEFT });
+  });
+
+  it("a customer who bore the commission gets their share back, never more than they paid at the till", async () => {
+    const t = await setup();
+    await env.DB.prepare("INSERT INTO shop_settings (shop_id, commission_bearer) VALUES (?, 'customer')").bind(t.shop).run();
+    const id = await booking(t);
+    // 2500 plus the 250 fee, less the 1250 deposit: 1500 paid at the till.
+    const sale = await ring(t, id);
+    expect(sale).toMatchObject({ total_pence: 2750, deposit_credit_pence: 1250, due_now_pence: 1500 });
+
+    const done = await refund(t, sale.id, [{ sale_item_id: await lineId(sale.id, t.service), quantity: 1 }]);
+    expect(done).toMatchObject({
+      requested_pence: 1250 + SERVICE_ON_1250,
+      refund_pence: 1250,
+      commission_reversal_pence: SERVICE_ON_1250,
+      customer_refund_pence: 1250 + SERVICE_ON_1250,
+    });
+    expect(done.customer_refund_pence).toBeLessThanOrEqual(sale.due_now_pence);
+    const money = await env.DB.prepare("SELECT amount_pence FROM bw_transactions WHERE sale_id = ? AND type = 'refund'")
+      .bind(sale.id)
+      .all();
+    expect(money.results).toEqual([{ amount_pence: 1250 + SERVICE_ON_1250 }]);
+  });
+
+  it("two refunds racing on the service part cannot both take it", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const extra = await seedPricedService(t.shop, 1000);
+    const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
+    const sale = await ring(t, id, {
+      items: [
+        { type: "service", serviceId: extra, quantity: 1, staffId: t.staff },
+        { type: "product", productId: product, quantity: 1 },
+      ],
+    });
+    const booked = await lineId(sale.id, t.service);
+    const { refund_request_id } = await saleRefundBody(t.shop, sale.id, [{ sale_item_id: booked, quantity: 1 }]);
+    const rival = await saleRefundBody(t.shop, sale.id, [{ sale_item_id: await lineId(sale.id, extra), quantity: 1 }]);
+
+    // This refund priced the booked service at the whole 2250 the services
+    // took at the till. Before it records, a refund of the other service
+    // (1000) lands. Together they would refund 3250 of services, past their
+    // 2250, even though the sale's whole till part (3250) is not exceeded.
+    let competitor: Response | null = null;
+    const { db, fired } = beforeRecordBatch(async () => {
+      competitor = await post(`/booking/shops/${t.shop}/sales/${sale.id}/refund`, t.token, rival);
+    });
+    const res = await post(`/booking/shops/${t.shop}/sales/${sale.id}/refund`, t.token, { refund_request_id }, {
+      ...env,
+      DB: db,
+    });
+    expect(fired(), "the record batch never ran").toBe(true);
+    expect(competitor!.status).toBe(200);
+    expect(((await competitor!.json()) as { data: RefundData }).data.refund_pence).toBe(1000);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ success: false, error: "This sale changed while refunding. Reload and try again." });
+    expect(await saleRow(sale.id)).toMatchObject({ status: "completed", refunded_pence: 1000 });
+    const claimed = await env.DB.prepare("SELECT returned_quantity AS q FROM sale_items WHERE id = ?")
+      .bind(booked)
+      .first<{ q: number }>();
+    expect(claimed?.q).toBe(0);
+
+    // Tried again, the booked service gives back what is left of the services.
+    const again = await post(`/booking/shops/${t.shop}/sales/${sale.id}/refund`, t.token, { refund_request_id });
+    const json = (await again.json()) as { error?: string; data: RefundData };
+    expect(again.status, json.error).toBe(200);
+    expect(json.data.refund_pence).toBe(1250);
+    expect(await saleRow(sale.id)).toMatchObject({ refunded_pence: 2250 });
+  });
+
+  it("money refunded without lines (a Stripe dashboard refund) comes off the services first", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
+    const sale = await ring(t, id, { tender: "stripe", items: [{ type: "product", productId: product, quantity: 1 }] });
+    expect(sale.due_now_pence).toBe(2250);
+    const paid = await postEvent({
+      id: evtId(),
+      type: "payment_intent.succeeded",
+      data: { object: { id: salePi(sale.id), metadata: { saleId: sale.id, shopId: t.shop, type: "sale", bookingId: id } } },
+    });
+    expect(paid.status).toBe(200);
+    // 500 of the 2250 QR charge refunded in the Stripe dashboard: booked
+    // against the sale with no lines.
+    const dashboard = await postEvent({
+      id: evtId(),
+      type: "charge.refunded",
+      data: {
+        object: {
+          payment_intent: salePi(sale.id),
+          amount: 2250,
+          amount_refunded: 500,
+          refunds: { data: [{ id: `re_dash_${sale.id.slice(0, 8)}` }] },
+        },
+      },
+    });
+    expect(dashboard.status).toBe(200);
+    expect(await saleRow(sale.id)).toMatchObject({ status: "completed", refunded_pence: 500 });
+
+    // Both lines at the till: each part fits (1250 + 1000), but only 1750 of
+    // the till part is left, so the 500 comes off the services.
+    const done = await refund(t, sale.id, [
+      { sale_item_id: await lineId(sale.id, t.service), quantity: 1 },
+      { sale_item_id: await lineId(sale.id, product), quantity: 1 },
+    ]);
+    expect(done).toMatchObject({
+      refund_pence: 1750,
+      commission_reversal_pence: calculateCommissionPence(750, 0.1).commission_pence + PRODUCT_ON_1000,
+      status: "pending",
+    });
+    expect(await lineRefunds(sale.id)).toEqual([
+      { item_type: "service", refund_pence: 750, restocked: 0 },
+      { item_type: "product", refund_pence: 1000, restocked: 1 },
+    ]);
     expect(await saleRow(sale.id)).toMatchObject({ status: "completed", refunded_pence: 2250 });
-    expect(await stockQty(t.shop, product)).toBe(4);
   });
 
   it("a refund that a concurrent one would push into the deposit is refused, from a stale read", async () => {
@@ -442,42 +726,24 @@ describe("refunding a booking sale at the till", () => {
     const id = await booking(t);
     const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
     const sale = await ring(t, id, { items: [{ type: "product", productId: product, quantity: 1 }] });
-    const { service } = await itemIds(sale.id);
+    const service = await lineId(sale.id, t.service);
     const { refund_request_id } = await saleRefundBody(t.shop, sale.id, [{ sale_item_id: service, quantity: 1 }]);
 
-    // A concurrent refund of 1000 lands after this request's checks read
-    // refunded_pence 0 (and so priced it at the whole 2250), before its record.
-    let sawReturn = false;
-    let fired = false;
-    const db = new Proxy(env.DB, {
-      get(target, prop) {
-        if (prop === "prepare") {
-          return (sql: string) => {
-            if (/INSERT INTO sale_returns /.test(sql)) sawReturn = true;
-            return target.prepare(sql);
-          };
-        }
-        if (prop === "batch") {
-          return async (stmts: D1PreparedStatement[]) => {
-            if (sawReturn && !fired) {
-              fired = true;
-              await target.prepare("UPDATE sales SET refunded_pence = 1000 WHERE id = ?").bind(sale.id).run();
-            }
-            return target.batch(stmts);
-          };
-        }
-        const value = Reflect.get(target, prop, target);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
+    // 1500 is booked against the sale without lines (as the webhook books a
+    // Stripe-dashboard refund) after this request's checks read
+    // refunded_pence 0, and before its record. With this refund's 1250 the
+    // sale would be refunded past the 2250 taken at the till.
+    const { db, fired } = beforeRecordBatch(async () => {
+      await env.DB.prepare("UPDATE sales SET refunded_pence = 1500 WHERE id = ?").bind(sale.id).run();
     });
     const res = await post(`/booking/shops/${t.shop}/sales/${sale.id}/refund`, t.token, { refund_request_id }, {
       ...env,
       DB: db,
     });
-    expect(fired, "the record batch never ran").toBe(true);
+    expect(fired(), "the record batch never ran").toBe(true);
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ success: false, error: "This sale changed while refunding. Reload and try again." });
-    expect(await saleRow(sale.id)).toMatchObject({ status: "completed", refunded_pence: 1000 });
+    expect(await saleRow(sale.id)).toMatchObject({ status: "completed", refunded_pence: 1500 });
     expect(await reversals(sale.id)).toEqual([]);
     const returned = await env.DB.prepare("SELECT returned_quantity AS q FROM sale_items WHERE id = ?")
       .bind(service)
@@ -489,8 +755,9 @@ describe("refunding a booking sale at the till", () => {
     const t = await setup();
     // Three 1000p lines and a 1p discount: each line's share of the discount
     // rounds to 0, so the lines price at 3000 against the 2999 left. The cap
-    // takes the refund to 2999, and the commission reversal stays on the
-    // lines' 3000 exactly as before: the ratio split is for booking sales.
+    // takes the refund to 2999, while the commission reversal and the line
+    // records stay on the lines' 3000, exactly as before: the per-type
+    // limits are for booking sales.
     const products = [
       await seedProduct(t.shop, { retailPence: 1000, stock: 5 }),
       await seedProduct(t.shop, { retailPence: 1000, stock: 5 }),
@@ -501,8 +768,8 @@ describe("refunding a booking sale at the till", () => {
       items: products.map((productId) => ({ type: "product", productId, quantity: 1 })),
     });
     expect(await saleRow(sale.id)).toMatchObject({ deposit_credit_pence: 0 });
-    const { products: lines } = await itemIds(sale.id);
-    expect(lines).toHaveLength(3);
+    const lines: string[] = [];
+    for (const p of products) lines.push(await lineId(sale.id, p));
 
     const done = await refund(
       t,
@@ -521,6 +788,11 @@ describe("refunding a booking sale at the till", () => {
     expect(await reversals(sale.id)).toEqual([
       { services_amount_pence: 0, retail_amount_pence: -3000, commission_amount_pence: -commission, status: "pending" },
     ]);
+    expect(await lineRefunds(sale.id)).toEqual([
+      { item_type: "product", refund_pence: 1000, restocked: 1 },
+      { item_type: "product", refund_pence: 1000, restocked: 1 },
+      { item_type: "product", refund_pence: 1000, restocked: 1 },
+    ]);
     expect(await saleRow(sale.id)).toMatchObject({ status: "refunded", refunded_pence: 2999 });
   });
 });
@@ -530,6 +802,14 @@ describe("the deposit's charge refunded or disputed after the booking sale", () 
     for (const tender of ["cash", "stripe"] as const) {
       const t = await setup();
       const id = await booking(t);
+      // A booking-only commission row, as older bookings carry: it is the
+      // deposit's, so the refund marks it, exactly as a dispute does.
+      await env.DB.prepare(
+        `INSERT INTO bw_commission_ledger (id, shop_id, booking_id, services_amount_pence, commission_amount_pence, commission_bearer, status)
+         VALUES (?, ?, ?, 1250, 125, 'shop', 'pending')`
+      )
+        .bind(crypto.randomUUID(), t.shop, id)
+        .run();
       const saleId = await completedBookingSale(t, id, tender);
       const before = await saleSnapshot(saleId);
       const calls = spyStripe();
@@ -545,6 +825,8 @@ describe("the deposit's charge refunded or disputed after the booking sale", () 
       expect(await saleRow(saleId), tender).toEqual({ status: "completed", refunded_pence: 0, deposit_credit_pence: 1250 });
       // The sale, its money, its ledger row and its returns: all as they were.
       expect(await saleSnapshot(saleId), tender).toEqual(before);
+      const bookingLedger = (await bookingSnapshot(id)).ledger as Array<{ status: string }>;
+      expect(bookingLedger.map((r) => r.status), tender).toEqual(["refunded"]);
       expect((await bookingRow(id))?.status, tender).toBe("completed");
       expect(calls, tender).toEqual([]);
       vi.restoreAllMocks();

@@ -1035,16 +1035,11 @@ r.post("/stripe", async (c) => {
               audit.entityId = marked.bookingId;
               audit.details.resolved = true;
             }
-            // Never poison a real sale's commission record: if the booking has
-            // since been resurrected and checked out, its ledger row belongs to
-            // that sale, not to this deposit refund.
-            const hasSale = await db
-              .prepare("SELECT id FROM sales WHERE booking_id = ? LIMIT 1")
-              .bind(marked.bookingId)
-              .first<{ id: string }>();
-            if (!hasSale) {
-              await setLedgerStatus(db, marked.bookingId, null, "refunded");
-            }
+            // Only the booking-only commission rows: a row that also names a
+            // sale (a booking that was later paid at the till, or checked out)
+            // is that sale's, and a deposit refund never changes it. The same
+            // rule as a deposit dispute.
+            await setLedgerStatus(db, marked.bookingId, null, "refunded");
             // Kill the checkout deposit-credit even when the refund happened
             // out-of-band (Stripe dashboard) or the cancel endpoint crashed
             // before recording — the webhook is the durable reconciler.
