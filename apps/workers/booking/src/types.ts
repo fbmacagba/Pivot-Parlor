@@ -17,6 +17,9 @@ export type Env = {
   RESEND_API_KEY?: string;
   /** Signing secret of this worker's Stripe webhook endpoint (wrangler secret). */
   STRIPE_WEBHOOK_SECRET?: string;
+  /** "true" on staging only: lets the end-to-end suite refund a made-up test
+   *  deposit without calling Stripe (lib/e2e.ts). Never set in production. */
+  E2E_FIXTURES?: string;
 };
 
 export interface JWTUser {

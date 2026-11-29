@@ -20,6 +20,7 @@ import slotsRouter from "./routes/slots.js";
 import connectProxyRouter from "./routes/connect-proxy.js";
 import salesProxyRouter from "./routes/sales-proxy.js";
 import refundRequestsRouter from "./routes/refund-requests.js";
+import e2eFixturesRouter from "./routes/e2e-fixtures.js";
 import waitlistRouter from "./routes/waitlist.js";
 import aiRouter from "./routes/ai.js";
 import jobsRouter from "./routes/jobs.js";
@@ -200,6 +201,8 @@ app.route("/api/invites", invitesRouter);
 app.route("/api/shops/:shopId/connect", connectProxyRouter);
 app.route("/api/shops/:shopId/sales", salesProxyRouter);
 app.route("/api/shops/:shopId/refund-requests", refundRequestsRouter);
+// Staging-only test fixtures: 404 unless E2E_FIXTURES is on (never in production).
+app.route("/api/shops/:shopId/e2e", e2eFixturesRouter);
 app.route("/api/shops/:shopId/staff", staffRouter);
 app.route("/api/shops/:shopId/services", servicesRouter);
 app.route("/api/shops/:shopId/schedule", scheduleRouter);

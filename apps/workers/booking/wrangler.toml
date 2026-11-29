@@ -88,8 +88,11 @@ bucket_name = "pivot-parlor-audit-staging"
 binding = "QUEUE"
 queue = "pivot-parlor-reminders-staging"
 
+# E2E_FIXTURES: staging only. NEVER add it to the production [vars] above: it
+# lets a made-up test deposit be refunded without calling Stripe (src/lib/e2e.ts).
 [env.staging.vars]
 ENVIRONMENT = "staging"
+E2E_FIXTURES = "true"
 PLATFORM_URL = "https://pivot-parlor-api-staging.bmorris0565.workers.dev"
 WEB_URL = "https://staging.pivot-parlor-web.pages.dev"
 
