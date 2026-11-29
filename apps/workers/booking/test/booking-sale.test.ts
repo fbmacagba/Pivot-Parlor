@@ -504,19 +504,6 @@ describe("POST /booking/shops/:shopId/sales with a booking_id", () => {
     expect(state?.total_amount_pence).toBe(2500);
   });
 
-  it("a Stripe QR payment for a booking is not available yet", async () => {
-    const t = await setup();
-    const id = await booking(t);
-    const res = await take(t, id, {
-      tender: "stripe",
-      success_url: "https://shop.test/done",
-      cancel_url: "https://shop.test/cancel",
-    });
-    expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ success: false, error: "Not available yet" });
-    await expectUntouched(id);
-  });
-
   it("a booking the quote refuses is refused with the quote's answer", async () => {
     const t = await setup();
     const cancelled = await booking(t, { status: "cancelled" });

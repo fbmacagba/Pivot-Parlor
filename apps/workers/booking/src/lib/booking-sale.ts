@@ -65,7 +65,7 @@ const refuse = (status: 400 | 404 | 409, error: string): BookingQuoteResult => (
 
 /** One live sale per booking: a pending, completed, refunded or disputed sale
  *  already holds it (a voided one does not). */
-async function hasLiveSale(db: D1Database, shopId: string, bookingId: string): Promise<boolean> {
+export async function hasLiveSale(db: D1Database, shopId: string, bookingId: string): Promise<boolean> {
   const liveSale = await db
     .prepare(
       `SELECT id FROM sales
@@ -74,6 +74,51 @@ async function hasLiveSale(db: D1Database, shopId: string, bookingId: string): P
     .bind(bookingId, shopId)
     .first<{ id: string }>();
   return liveSale !== null;
+}
+
+/** The one-live-sale rule inside a sale's own batch, placed before its
+ *  INSERT: it writes NULL into the NOT NULL sales.status (migration 035) of
+ *  any live sale the booking already has, which rolls the whole batch back.
+ *  So a sale recorded after this one's quote was read still wins, and this
+ *  one is never recorded beside it. */
+export function liveSaleGuardStatement(db: D1Database, shopId: string, bookingId: string): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE sales SET status = NULL
+       WHERE booking_id = ? AND shop_id = ? AND status IN ('pending','completed','refunded','disputed')`
+    )
+    .bind(bookingId, shopId);
+}
+
+/** True while booking ?1 of shop ?2 can still be completed by a sale: it is
+ *  open (confirmed or in_progress) and, when ?3 = 1 (the sale credits a
+ *  deposit), the booking's deposit, the latest booking-only deposit
+ *  transaction as the quote reads it, is still `captured`. A condition on the
+ *  bookings table, shared by the till's claim and the webhook's settlement of
+ *  a QR sale, so the two can never mean different things by it. */
+export const BOOKING_COMPLETABLE_SQL = `bookings.id = ?1 AND bookings.shop_id = ?2
+           AND bookings.status IN ('confirmed', 'in_progress')
+           AND (?3 = 0 OR EXISTS (
+             SELECT 1 FROM (
+               SELECT status, sale_id FROM bw_transactions
+               WHERE booking_id = ?1 AND shop_id = ?2 AND type = 'deposit'
+               ORDER BY created_at DESC, rowid DESC LIMIT 1
+             ) AS deposit
+             WHERE deposit.status = 'captured' AND deposit.sale_id IS NULL
+           ))`;
+
+/** BOOKING_COMPLETABLE_SQL read on its own (no claim). */
+export async function bookingCompletable(
+  db: D1Database,
+  shopId: string,
+  bookingId: string,
+  requireCapturedDeposit: boolean
+): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT 1 AS ok FROM bookings WHERE ${BOOKING_COMPLETABLE_SQL} LIMIT 1`)
+    .bind(bookingId, shopId, requireCapturedDeposit ? 1 : 0)
+    .first<{ ok: number }>();
+  return row !== null;
 }
 
 export async function quoteBookingSale(db: D1Database, shopId: string, bookingId: string): Promise<BookingQuoteResult> {
@@ -166,15 +211,18 @@ export async function quoteBookingSale(db: D1Database, shopId: string, bookingId
 }
 
 /** Statements that complete an open booking for a sale. The first is the
- *  guarded flip (confirmed|in_progress -> completed); callers check its
- *  changes === 1. With `requireCapturedDeposit` (the sale credits a deposit)
- *  the flip also needs the booking's deposit, the latest booking-only deposit
- *  transaction as the quote reads it, to be still `captured`, so a deposit
- *  refunded or disputed after the quote is never credited.
+ *  guarded flip (confirmed|in_progress -> completed, BOOKING_COMPLETABLE_SQL);
+ *  callers check its changes === 1. With `requireCapturedDeposit` (the sale
+ *  credits a deposit) the flip also needs the booking's deposit, the latest
+ *  booking-only deposit transaction as the quote reads it, to be still
+ *  `captured`, so a deposit refunded or disputed after the quote is never
+ *  credited.
  *
  *  The statements after it are not guarded: they must commit only once the
  *  flip has changed the booking. The till sale runs the flip on its own as
- *  the claim and puts the rest in the sale's batch. They write the sale's
+ *  the claim and puts the rest in the sale's batch; the webhook settling a QR
+ *  sale puts all of them in a batch whose first statement aborts it unless
+ *  the same condition holds. They write the sale's
  *  total and commission to the booking, and stamp total_amount_pence and
  *  completed_at in bw_booking_state, creating the row for a booking that
  *  has none yet (as check-in does). The deposit transaction is left as it
@@ -192,18 +240,7 @@ export function completeBookingStatements(
 ): D1PreparedStatement[] {
   return [
     db
-      .prepare(
-        `UPDATE bookings SET status = 'completed'
-         WHERE id = ?1 AND shop_id = ?2 AND status IN ('confirmed', 'in_progress')
-           AND (?3 = 0 OR EXISTS (
-             SELECT 1 FROM (
-               SELECT status, sale_id FROM bw_transactions
-               WHERE booking_id = ?1 AND shop_id = ?2 AND type = 'deposit'
-               ORDER BY created_at DESC, rowid DESC LIMIT 1
-             ) AS deposit
-             WHERE deposit.status = 'captured' AND deposit.sale_id IS NULL
-           ))`
-      )
+      .prepare(`UPDATE bookings SET status = 'completed' WHERE ${BOOKING_COMPLETABLE_SQL}`)
       .bind(a.bookingId, a.shopId, a.requireCapturedDeposit ? 1 : 0),
     db
       .prepare("UPDATE bookings SET amount_pence = ?, commission_pence = ? WHERE id = ? AND shop_id = ?")

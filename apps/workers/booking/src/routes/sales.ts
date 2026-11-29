@@ -12,6 +12,9 @@
  *   stripe — a hosted Checkout Session on the shop's Connect account
  *     (destination charge, application fee = commission). The counter shows
  *     the session URL as a QR; payment_intent.succeeded settles the sale.
+ *     On a booking it charges the balance (total less the deposit credit),
+ *     the fee is the commission the deposit did not already collect, and the
+ *     booking stays open until the payment lands.
  */
 import { Hono } from "hono";
 import type { Env } from "../types.js";
@@ -45,8 +48,11 @@ import {
 import { reportError } from "../services/report-error.js";
 import { sendReviewRequest } from "../services/review-request.js";
 import {
+  ALREADY_PAID_MESSAGE,
   DISCOUNT_BELOW_DEPOSIT,
   completeBookingStatements,
+  hasLiveSale,
+  liveSaleGuardStatement,
   lostClaimRefusal,
   quoteBookingSale,
   type BookingQuote,
@@ -185,16 +191,19 @@ r.post("/:shopId/sales", async (c) => {
   // A booking with nothing left to pay takes no money, so it is recorded as
   // cash whichever tender was pressed.
   const saleTender = quote && dueNowPence === 0 ? "cash" : tender;
-  if (quote && saleTender === "stripe") {
-    return c.json({ success: false, error: "Not available yet" }, 400);
-  }
+  // A Stripe QR charge is the money taken now. On a booking its application
+  // fee is the commission the deposit's payment did not already collect,
+  // never more than the charge itself.
+  const applicationFeePence = quote
+    ? Math.min(Math.max(0, commissionPence - quote.depositFeePaidPence), dueNowPence)
+    : commissionPence;
 
   const connectId = shopRow?.stripe_connect_account_id?.trim();
   if (saleTender === "stripe") {
     if (!connectId) {
       return c.json({ success: false, error: "Stripe Connect not configured" }, 400);
     }
-    if (customerTotalPence <= 0) {
+    if (dueNowPence <= 0) {
       return c.json({ success: false, error: "Stripe payment requires a total greater than zero" }, 400);
     }
     if (!isHttps(body.success_url) || !isHttps(body.cancel_url)) {
@@ -209,6 +218,9 @@ r.post("/:shopId/sales", async (c) => {
 
   const saleId = crypto.randomUUID();
   const isRecordOnly = saleTender !== "stripe";
+  // A record-only booking sale completes the booking now. A Stripe QR one
+  // leaves it open until the payment lands: the webhook completes it then.
+  const completesBooking = quote !== null && isRecordOnly;
   const consumption = await resolveConsumption(db, shopId, lines);
   // Set once the sale batch has completed the booking with it.
   let bookingCompleted = false as boolean;
@@ -226,8 +238,10 @@ r.post("/:shopId/sales", async (c) => {
   // guarded flip to completed, so a double press, or a booking or deposit
   // that changed since the quote, loses here before it touches stock. Any
   // failure after the claim puts the booking back to the status the quote
-  // read. The rest of the completion rides in the sale batch.
-  const completion = quote
+  // read. The rest of the completion rides in the sale batch. A Stripe QR
+  // sale claims nothing: the one-live-sale guard in its batch holds the
+  // booking instead.
+  const completion = completesBooking && quote
     ? completeBookingStatements(db, {
         shopId,
         bookingId: quote.bookingId,
@@ -239,7 +253,9 @@ r.post("/:shopId/sales", async (c) => {
       })
     : [];
   const reopenBooking = async (): Promise<void> => {
-    if (!quote) return;
+    // Only a booking this request claimed: a QR sale's booking was never
+    // flipped, and another sale may have completed it meanwhile.
+    if (!completesBooking || !quote) return;
     try {
       await db
         .prepare("UPDATE bookings SET status = ? WHERE id = ? AND shop_id = ? AND status = 'completed'")
@@ -250,7 +266,7 @@ r.post("/:shopId/sales", async (c) => {
       reportError("booking_sale.reopen", e, { shopId, bookingId: quote.bookingId, saleId });
     }
   };
-  if (quote) {
+  if (completesBooking && quote) {
     const flip = await completion[0]!.run();
     if ((flip.meta?.changes ?? 0) !== 1) {
       const lost = await lostClaimRefusal(db, shopId, quote.bookingId);
@@ -278,6 +294,9 @@ r.post("/:shopId/sales", async (c) => {
 
   try {
     await db.batch([
+      // One live sale per booking, decided in the same transaction as the
+      // insert: a sale recorded since this one's quote rolls this one back.
+      ...(quote ? [liveSaleGuardStatement(db, shopId, quote.bookingId)] : []),
       ...buildSaleBatch(db, {
         saleId,
         shopId,
@@ -327,21 +346,27 @@ r.post("/:shopId/sales", async (c) => {
     // give the claimed stock back.
     await reopenBooking();
     await releaseSaleStock(db, shopId, stockClaim.claims);
+    // The guard lost: another sale holds the booking. Anything else is a
+    // real failure.
+    if (quote && (await hasLiveSale(db, shopId, quote.bookingId))) {
+      return c.json({ success: false, error: ALREADY_PAID_MESSAGE }, 409);
+    }
     throw e;
   }
-  bookingCompleted = quote !== null;
+  bookingCompleted = completesBooking;
 
   let paymentUrl: string | null = null;
   if (saleTender === "stripe") {
     try {
       const session = await createCheckoutSession({
         secret: c.env.STRIPE_SECRET_KEY,
-        amountPence: customerTotalPence,
+        amountPence: dueNowPence,
         currency: "gbp",
         productName: `Sale at ${shopRow?.name ?? "shop"}`,
         destinationAccount: connectId!,
-        applicationFeePence: commissionPence,
-        metadata: { saleId, shopId, type: "sale" },
+        applicationFeePence,
+        // Still a till sale to the webhook; the booking it pays for is named.
+        metadata: quote ? { saleId, shopId, type: "sale", bookingId: quote.bookingId } : { saleId, shopId, type: "sale" },
         successUrl: body.success_url!,
         cancelUrl: body.cancel_url!,
         idempotencyKey: `sale:${saleId}`,
