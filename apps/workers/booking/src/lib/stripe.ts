@@ -226,6 +226,19 @@ export async function listRefundsForPaymentIntent(
 }
 
 /**
+ * The metadata Stripe holds for a PaymentIntent (saleId, bookingId, type: set
+ * when the payment was created). Used to place a dispute that arrives before
+ * payment_intent.succeeded, when no stored row holds the PI id yet.
+ */
+export async function getPaymentIntentMetadata(
+  secret: string,
+  paymentIntentId: string
+): Promise<Record<string, unknown>> {
+  const data = await stripeGet(secret, `/payment_intents/${encodeURIComponent(paymentIntentId)}`);
+  return (data.metadata ?? {}) as Record<string, unknown>;
+}
+
+/**
  * Close an open Checkout Session so it can no longer be paid. Used when an
  * unpaid deposit booking is cancelled: the session would otherwise stay
  * payable until it lapses. Stripe refuses a session that is already complete
