@@ -72,7 +72,13 @@ export interface RefundSale {
   subtotal_pence: number;
   discount_pence: number;
   refunded_pence: number;
-  items: Array<{ id: string; quantity: number; line_total_pence: number }>;
+  items: Array<{ id: string; quantity: number; line_total_pence: number; item_type?: string }>;
+}
+
+/** What each part of a booking sale can still refund at the till (the sale detail's `refund_limits`). */
+export interface RefundLimits {
+  services_pence: number;
+  retail_pence: number;
 }
 
 /**
@@ -80,15 +86,31 @@ export interface RefundSale {
  * (each line's share of the discount comes off first; the total is capped at
  * what is left to refund). A service fee the customer paid on top is returned
  * by the API as well and is not part of this figure.
+ *
+ * A booking sale comes with `limits`: the lines are priced the same way, then
+ * each part (services, products) is capped at what the till can still refund
+ * for it, as the server does.
  */
-export function refundAmountPence(sale: RefundSale, lines: Array<{ sale_item_id: string; quantity: number }>): number {
+export function refundAmountPence(
+  sale: RefundSale,
+  lines: Array<{ sale_item_id: string; quantity: number }>,
+  limits?: RefundLimits | null
+): number {
   let total = 0;
+  let services = 0;
+  let retail = 0;
   for (const line of lines) {
     const item = sale.items.find((i) => i.id === line.sale_item_id);
     if (!item || item.quantity <= 0 || line.quantity <= 0) continue;
     const discountShare =
       sale.subtotal_pence > 0 ? Math.round((sale.discount_pence * item.line_total_pence) / sale.subtotal_pence) : 0;
-    total += Math.round(((item.line_total_pence - discountShare) * line.quantity) / item.quantity);
+    const priced = Math.round(((item.line_total_pence - discountShare) * line.quantity) / item.quantity);
+    total += priced;
+    if (item.item_type === "service") services += priced;
+    else retail += priced;
+  }
+  if (limits) {
+    return Math.min(services, Math.max(0, limits.services_pence)) + Math.min(retail, Math.max(0, limits.retail_pence));
   }
   const refundable = sale.subtotal_pence - sale.discount_pence - sale.refunded_pence;
   return Math.max(0, Math.min(total, refundable));

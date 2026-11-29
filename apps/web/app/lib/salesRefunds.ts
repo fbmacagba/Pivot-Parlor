@@ -61,6 +61,8 @@ export interface SaleReturn {
 
 export interface SaleDetail extends SaleRow {
   refunded_pence: number;
+  /** What each part can still refund at the till; null when no deposit was credited. */
+  refund_limits?: { services_pence: number; retail_pence: number } | null;
   deposit_note?: "credited" | "refunded" | "disputed" | "none";
   items: SaleItem[];
   returns: SaleReturn[];

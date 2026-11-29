@@ -868,3 +868,32 @@ describe("the deposit's charge refunded or disputed after the booking sale", () 
     }
   });
 });
+
+describe("the sale detail's refund limits", () => {
+  async function limits(t: Till, saleId: string): Promise<unknown> {
+    const res = await send(
+      new Request(`https://booking.test/booking/shops/${t.shop}/sales/${saleId}`, {
+        headers: { Authorization: `Bearer ${t.token}` },
+      })
+    );
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { data: { refund_limits: unknown } }).data.refund_limits;
+  }
+
+  it("the sale detail gives a booking sale's refund limits per part", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
+    const sale = await ring(t, id, { items: [{ type: "product", productId: product, quantity: 1 }] });
+    expect(await limits(t, sale.id)).toEqual({ services_pence: 1250, retail_pence: 1000 });
+    await refund(t, sale.id, [{ sale_item_id: await lineId(sale.id, t.service), quantity: 1 }]);
+    expect(await limits(t, sale.id)).toEqual({ services_pence: 0, retail_pence: 1000 });
+  });
+
+  it("a counter sale has no refund limits", async () => {
+    const t = await setup();
+    const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
+    const sale = await ring(t, null, { items: [{ type: "product", productId: product, quantity: 1 }] });
+    expect(await limits(t, sale.id)).toBeNull();
+  });
+});

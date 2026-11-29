@@ -533,9 +533,22 @@ r.get("/:shopId/sales/:saleId", async (c) => {
     if (tx?.status === "captured") depositNote = "credited";
     else if (tx?.status === "refunded" || tx?.status === "disputed") depositNote = tx.status;
   }
+  // What each part can still refund at the till; null when no deposit was credited.
+  let refundLimits: { services_pence: number; retail_pence: number } | null = null;
+  if (Number(sale.deposit_credit_pence ?? 0) > 0) {
+    const room = await tillRefundRoom(
+      db,
+      shopId,
+      saleId,
+      sale as unknown as Parameters<typeof tillRefundRoom>[3],
+      (items.results ?? []) as unknown as Array<{ item_type: string; line_total_pence: number }>
+    );
+    const bounded = boundToWhole(room.remaining.servicesPence, room.remaining.retailPence, room.wholeRemainingPence);
+    refundLimits = { services_pence: bounded.servicesPence, retail_pence: bounded.retailPence };
+  }
   return c.json({
     success: true,
-    data: { ...sale, deposit_note: depositNote, items: d1Rows(items), returns: d1Rows(returns) },
+    data: { ...sale, deposit_note: depositNote, refund_limits: refundLimits, items: d1Rows(items), returns: d1Rows(returns) },
   });
 });
 
@@ -605,6 +618,58 @@ async function refundedByPart(db: D1Database, shopId: string, saleId: string): P
     .bind(saleId, shopId)
     .first<{ services: number; retail: number }>();
   return { servicesPence: Number(row?.services ?? 0), retailPence: Number(row?.retail ?? 0) };
+}
+
+/**
+ * What each part of a booking sale can still refund at the till, and the most
+ * the two together can. The deposit is credited against the services first
+ * (its own application fee was taken at the service rate), then the products,
+ * in the sale-value terms refunded_pence uses (tip and customer fee excluded).
+ * Each part refunds at most what the till took for it less what that part has
+ * already refunded, whatever the order of the refunds. The whole till part
+ * bounds the sum too: refunded_pence also counts money refunded without lines
+ * (a Stripe dashboard refund), and the parts' rounding can sit a penny above
+ * it; any excess comes off the services first.
+ */
+async function tillRefundRoom(
+  db: D1Database,
+  shopId: string,
+  saleId: string,
+  sale: { subtotal_pence: number; discount_pence: number; refunded_pence: number; deposit_credit_pence: number },
+  items: Array<{ item_type: string; line_total_pence: number }>
+): Promise<{ tillParts: TillParts; remaining: TillParts; wholeRemainingPence: number }> {
+  const depositCreditPence = Number(sale.deposit_credit_pence);
+  let servicesValue = 0;
+  let retailValue = 0;
+  for (const item of items) {
+    const share =
+      sale.subtotal_pence > 0 ? Math.round((sale.discount_pence * item.line_total_pence) / sale.subtotal_pence) : 0;
+    const value = item.line_total_pence - share;
+    if (item.item_type === "service") servicesValue += value;
+    else retailValue += value;
+  }
+  const serviceCredit = Math.min(depositCreditPence, servicesValue);
+  const tillParts: TillParts = {
+    servicesPence: Math.max(0, servicesValue - serviceCredit),
+    retailPence: Math.max(0, retailValue - (depositCreditPence - serviceCredit)),
+  };
+  const done = await refundedByPart(db, shopId, saleId);
+  return {
+    tillParts,
+    remaining: {
+      servicesPence: Math.max(0, tillParts.servicesPence - done.servicesPence),
+      retailPence: Math.max(0, tillParts.retailPence - done.retailPence),
+    },
+    wholeRemainingPence: Math.max(0, sale.subtotal_pence - sale.discount_pence - depositCreditPence - sale.refunded_pence),
+  };
+}
+
+/** Bring two part amounts within the whole bound, taking the excess off the services first. */
+function boundToWhole(servicesPence: number, retailPence: number, wholePence: number): TillParts {
+  const excess = servicesPence + retailPence - wholePence;
+  if (excess <= 0) return { servicesPence, retailPence };
+  const fromServices = Math.min(excess, servicesPence);
+  return { servicesPence: servicesPence - fromServices, retailPence: retailPence - (excess - fromServices) };
 }
 
 /** Take one part's priced lines down, first line first, until they sum to
@@ -717,40 +782,18 @@ export async function priceSaleRefund(
   let tillParts: TillParts | null = null;
   if (depositCreditPence > 0) {
     // A booking sale. Its deposit was paid online, so it is not the till's to
-    // give back. The deposit is credited against the services first (its own
-    // application fee was taken at the service rate), then the products, in
-    // the sale-value terms refunded_pence uses (tip and customer fee
-    // excluded). Each part then refunds at most what the till took for it,
-    // whatever the order of the refunds, and the commission reversed is on
-    // the money that actually comes back.
-    let servicesValue = 0;
-    let retailValue = 0;
-    for (const item of itemRows.results ?? []) {
-      const value = item.line_total_pence - discountShare(item.line_total_pence);
-      if (item.item_type === "service") servicesValue += value;
-      else retailValue += value;
-    }
-    const serviceCredit = Math.min(depositCreditPence, servicesValue);
-    tillParts = {
-      servicesPence: Math.max(0, servicesValue - serviceCredit),
-      retailPence: Math.max(0, retailValue - (depositCreditPence - serviceCredit)),
-    };
-    const done = await refundedByPart(db, shopId, saleId);
-    refundServicesPence = Math.min(refundServicesPence, Math.max(0, tillParts.servicesPence - done.servicesPence));
-    refundRetailPence = Math.min(refundRetailPence, Math.max(0, tillParts.retailPence - done.retailPence));
-    // The whole till part bounds the sum too, as the refund's guard does:
-    // refunded_pence also counts money refunded without lines (a Stripe
-    // dashboard refund), and the parts' rounding can sit a penny above it.
-    // Any excess comes off the services first.
-    const excess =
-      refundServicesPence +
-      refundRetailPence -
-      Math.max(0, sale.subtotal_pence - sale.discount_pence - depositCreditPence - sale.refunded_pence);
-    if (excess > 0) {
-      const fromServices = Math.min(excess, refundServicesPence);
-      refundServicesPence -= fromServices;
-      refundRetailPence -= excess - fromServices;
-    }
+    // give back: each part refunds at most what the till took for it (see
+    // tillRefundRoom), and the commission reversed is on the money that
+    // actually comes back.
+    const room = await tillRefundRoom(db, shopId, saleId, sale, itemRows.results ?? []);
+    tillParts = room.tillParts;
+    const bounded = boundToWhole(
+      Math.min(refundServicesPence, room.remaining.servicesPence),
+      Math.min(refundRetailPence, room.remaining.retailPence),
+      room.wholeRemainingPence
+    );
+    refundServicesPence = bounded.servicesPence;
+    refundRetailPence = bounded.retailPence;
     trimPart(priced, true, refundServicesPence);
     trimPart(priced, false, refundRetailPence);
     refundPence = refundServicesPence + refundRetailPence;

@@ -97,3 +97,39 @@ describe("refundAmountPence", () => {
     ).toBe(0);
   });
 });
+
+describe("refundAmountPence with till limits", () => {
+  const sale = {
+    subtotal_pence: 3500,
+    discount_pence: 0,
+    refunded_pence: 0,
+    items: [
+      { id: "svc", item_type: "service", quantity: 1, line_total_pence: 2500 },
+      { id: "prod", item_type: "product", quantity: 1, line_total_pence: 1000 },
+    ],
+  };
+  const limits = { services_pence: 1250, retail_pence: 1000 };
+  const svc = { sale_item_id: "svc", quantity: 1 };
+  const prod = { sale_item_id: "prod", quantity: 1 };
+
+  it("caps the service part at what the till took for it", () => {
+    expect(refundAmountPence(sale, [svc], limits)).toBe(1250);
+  });
+
+  it("adds the parts when both lines are chosen", () => {
+    expect(refundAmountPence(sale, [svc, prod], limits)).toBe(2250);
+  });
+
+  it("refunds the product in full", () => {
+    expect(refundAmountPence(sale, [prod], limits)).toBe(1000);
+  });
+
+  it("gives nothing for a part that has no room left", () => {
+    expect(refundAmountPence(sale, [svc], { services_pence: 0, retail_pence: 1000 })).toBe(0);
+  });
+
+  it("is today's figure without limits, null or undefined", () => {
+    expect(refundAmountPence(sale, [svc, prod])).toBe(3500);
+    expect(refundAmountPence(sale, [svc, prod], null)).toBe(3500);
+  });
+});

@@ -11,6 +11,7 @@ import { formatPence } from "@repo/utils";
 import { ErrorScreen } from "~/components/ErrorScreen";
 import { AddEvidence } from "~/components/admin/AddEvidence";
 import { RefundPanel } from "~/components/admin/RefundPanel";
+import { SaleRowAmount } from "~/components/admin/SaleRowAmount";
 import { tenderLabel } from "~/components/admin/salesSummary";
 import { Button } from "~/components/ui/Button";
 import { Input } from "~/components/ui/Input";
@@ -126,9 +127,7 @@ export default function StaffRefunds() {
                     </div>
                     <div className="ml-auto flex shrink-0 items-center gap-4">
                       <StatusBadge status={sale.status} />
-                      <span className="w-20 text-right text-sm font-semibold text-gold">
-                        {formatPence(sale.total_pence)}
-                      </span>
+                      <SaleRowAmount total_pence={sale.total_pence} deposit_credit_pence={sale.deposit_credit_pence} />
                       {(sale.status === "completed" || sale.status === "refunded") && (
                         <Link
                           to={`/staff/refunds${baseQuery}${baseQuery ? "&" : "?"}sale=${sale.id}`}
