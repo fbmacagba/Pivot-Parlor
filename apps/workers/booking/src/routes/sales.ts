@@ -54,6 +54,7 @@ import {
   hasLiveSale,
   liveSaleGuardStatement,
   lostClaimRefusal,
+  commissionTermsFrom,
   quoteBookingSale,
   type BookingQuote,
 } from "../lib/booking-sale.js";
@@ -173,9 +174,7 @@ r.post("/:shopId/sales", async (c) => {
     .prepare("SELECT commission_bearer FROM shop_settings WHERE shop_id = ? LIMIT 1")
     .bind(shopId)
     .first<{ commission_bearer: string }>();
-  const commissionBearer = settings?.commission_bearer ?? "shop";
-  const commissionRate = Number(shopRow?.commission_rate ?? 0.1);
-  const retailCommissionRate = Number(shopRow?.retail_commission_rate ?? commissionRate);
+  const { commissionBearer, commissionRate, retailCommissionRate } = commissionTermsFrom(shopRow, settings);
 
   const { discountedServicesPence, discountedRetailPence, commissionPence } = computeCommission({
     servicesPence,
@@ -490,6 +489,9 @@ r.get("/:shopId/sales/booking-quote/:bookingId", async (c) => {
       base_price_pence: q.baseLine.unit_price_pence,
       deposit_credit_pence: q.depositCreditPence,
       deposit_note: q.depositNote,
+      commission_bearer: q.commissionBearer,
+      commission_rate: q.commissionRate,
+      retail_commission_rate: q.retailCommissionRate,
     },
   });
 });

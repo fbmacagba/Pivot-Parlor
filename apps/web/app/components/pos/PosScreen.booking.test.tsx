@@ -1,4 +1,5 @@
-import { createElement, type ReactNode } from "react";
+import { act, createElement, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
@@ -8,7 +9,8 @@ vi.mock("react-router", async (importOriginal) => {
   return {
     ...(await importOriginal<typeof import("react-router")>()),
     Form: passthrough,
-    Link: ({ children, to }: { children?: ReactNode; to: string }) => createElement("a", { href: to }, children),
+    Link: ({ children, to, onClick }: { children?: ReactNode; to: string; onClick?: () => void }) =>
+      createElement("a", { href: to, onClick }, children),
     useFetcher: () => ({ state: "idle", data: undefined, load: () => undefined }),
     useNavigate: () => () => undefined,
     useNavigation: () => ({ state: "idle", formData: undefined }),
@@ -30,22 +32,25 @@ const booking: PosBooking = {
   base_price_pence: 2500,
   deposit_credit_pence: 1250,
   deposit_note: "credited",
+  commission_bearer: "shop",
+  commission_rate: 0.1,
+  retail_commission_rate: 0.2,
 };
 
+const props = (over: Record<string, unknown> = {}) => ({
+  role: "admin" as const,
+  shopId: null,
+  services: [],
+  products: [],
+  staff: [],
+  canVoid: true,
+  developerNeedsShop: false,
+  actionData: undefined,
+  ...over,
+});
+
 function render(over: Record<string, unknown> = {}): string {
-  return renderToStaticMarkup(
-    createElement(PosScreen, {
-      role: "admin",
-      shopId: null,
-      services: [],
-      products: [],
-      staff: [],
-      canVoid: true,
-      developerNeedsShop: false,
-      actionData: undefined,
-      ...over,
-    }),
-  );
+  return renderToStaticMarkup(createElement(PosScreen, props(over) as never));
 }
 
 describe("PosScreen in booking mode", () => {
@@ -79,10 +84,71 @@ describe("PosScreen in booking mode", () => {
     expect(html).toContain("Stripe QR");
   });
 
-  it("shows a refused quote as an alert above an ordinary till", () => {
-    const html = render({ bookingError: "This booking has already been paid." });
+  it("shows a refused quote as an alert with the way back, not a till", () => {
+    const html = render({ bookingError: "This booking has already been paid.", bookingId: "b-1" });
     expect(html).toContain('role="alert"');
     expect(html).toContain("This booking has already been paid.");
-    expect(html).toContain("Total to collect");
+    expect(html).toContain("Back to the booking");
+    expect(html).not.toContain("Total to collect");
+  });
+
+  it("shows a customer-bears shop's service fee as due when the deposit covers the booked price", () => {
+    const html = render({
+      booking: { ...booking, commission_bearer: "customer", deposit_credit_pence: 2500 },
+    });
+    expect(html).toContain("Service fee");
+    expect(html).toContain("£2.50");
+    expect(html).not.toContain("Complete booking");
+    expect(html).toContain("Card (own machine)");
+    expect(html).toContain("Complete sale");
+  });
+
+  it("shows the Back to the booking link beside an error", () => {
+    const html = render({
+      booking,
+      bookingId: "b-1",
+      actionData: { error: "This booking has already been paid." },
+    });
+    expect(html).toContain("This booking has already been paid.");
+    expect(html).toContain("Back to the booking");
+  });
+
+  it("with a refused quote and a sale error: both messages, the way back, and no cart or pay button", () => {
+    const html = render({
+      booking: null,
+      bookingId: "b-1",
+      bookingError: "This booking has already been paid.",
+      actionData: { error: "Something else went wrong." },
+    });
+    expect(html).toContain("This booking has already been paid.");
+    expect(html).toContain("Something else went wrong.");
+    expect(html).toContain("Back to the booking");
+    expect(html).toContain("Open the till without this booking");
+    expect(html).not.toContain("Complete sale");
+    expect(html).not.toContain("Create payment QR");
+    expect(html).not.toContain("aria-pressed");
+    expect(html).not.toContain("Total to collect");
+  });
+
+  it("Leave booking empties the cart, discount and tip", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const service = { id: "s-1", name: "Beard Trim", price_pence: 1500, category: "Barbering" };
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    const screen = (b: PosBooking | null) => createElement(PosScreen, props({ booking: b, services: [service] }) as never);
+
+    await act(async () => root.render(screen(booking)));
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('button[aria-label="Add Beard Trim"]')?.click();
+    });
+    expect(el.textContent).toContain("Beard Trim");
+    expect(el.textContent).toContain("1 in cart");
+
+    const leave = Array.from(el.querySelectorAll("a")).find((a) => a.textContent === "Leave booking");
+    await act(async () => leave?.click());
+    await act(async () => root.render(screen(null)));
+    expect(el.textContent).toContain("Tap a service or product to add it.");
+    expect(el.textContent).not.toContain("1 in cart");
+    await act(async () => root.unmount());
   });
 });

@@ -3,6 +3,7 @@
  * sales API does (POST /:shopId/sales with booking_id). Pure, so it is tested
  * directly.
  */
+import { computeCommission } from "@repo/utils";
 import type { PosBooking } from "~/lib/pos";
 import { posTotals } from "./posTotals";
 
@@ -11,7 +12,9 @@ export interface BookingTotals {
   subtotalPence: number;
   discountPence: number | null;
   tipPence: number | null;
-  /** Subtotal less discount plus tip. null while a field is unreadable or the discount is too large. */
+  /** The service fee a customer-bears shop adds to the sale (0 when the shop bears it). */
+  serviceFeePence: number;
+  /** Subtotal less discount plus tip plus the service fee. null while a field is unreadable or the discount is too large. */
   totalPence: number | null;
   depositCreditPence: number;
   /** What is taken now: the total less the deposit. null whenever the total is. */
@@ -26,16 +29,19 @@ const DISCOUNT_BELOW_DEPOSIT = "The discount cannot take the total below the dep
 /**
  * Like posTotals, with the booked service in the subtotal and the deposit
  * taken off the total. The API refuses a discount that leaves less than the
- * deposit, and so does this. A shop that passes the service fee to the
- * customer has it added by the API: the till shows the figure it returns.
+ * deposit, and so does this. A shop whose customer bears the commission has
+ * the service fee added: the same computeCommission the booking worker calls,
+ * on the same amounts, so the figure here is the one the sale records.
  */
 export function bookingTotals(
   booking: PosBooking,
-  extrasSubtotalPence: number,
+  /** The extras in the cart, split as the sale splits them for commission. */
+  extras: { servicesPence: number; retailPence: number },
   discountInput: string,
   tipInput: string,
 ): BookingTotals {
-  const subtotalPence = booking.base_price_pence + extrasSubtotalPence;
+  const servicesPence = booking.base_price_pence + extras.servicesPence;
+  const subtotalPence = servicesPence + extras.retailPence;
   const base = posTotals(subtotalPence, discountInput, tipInput);
   const depositCreditPence = booking.deposit_credit_pence;
 
@@ -44,10 +50,22 @@ export function bookingTotals(
     discountError = DISCOUNT_BELOW_DEPOSIT;
     totalPence = null;
   }
+  let serviceFeePence = 0;
+  if (totalPence !== null && base.discountPence !== null && booking.commission_bearer === "customer") {
+    serviceFeePence = computeCommission({
+      servicesPence,
+      retailPence: extras.retailPence,
+      discountPence: base.discountPence,
+      commissionRate: booking.commission_rate,
+      retailCommissionRate: booking.retail_commission_rate,
+    }).commissionPence;
+    totalPence += serviceFeePence;
+  }
   return {
     subtotalPence,
     discountPence: base.discountPence,
     tipPence: base.tipPence,
+    serviceFeePence,
     totalPence,
     depositCreditPence,
     dueNowPence: totalPence === null ? null : totalPence - depositCreditPence,

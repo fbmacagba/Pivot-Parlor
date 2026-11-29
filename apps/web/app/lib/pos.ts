@@ -49,6 +49,10 @@ export interface PosBooking {
   base_price_pence: number;
   deposit_credit_pence: number;
   deposit_note: "none" | "credited" | "refunded" | "disputed";
+  /** The shop's commission terms, for the service fee a customer-bears shop adds. */
+  commission_bearer: string;
+  commission_rate: number;
+  retail_commission_rate: number;
 }
 
 export interface PosSaleResult {
@@ -135,6 +139,8 @@ export async function posLoader({ request, context }: LoaderFunctionArgs, role: 
     shopId,
     booking,
     bookingError,
+    // Kept when the quote is refused, so the screen can still offer the way back.
+    bookingId: bookingId || null,
     services,
     // Back-bar (professional-use) products are not retail lines.
     products: products.filter((p) => p.is_professional !== 1),

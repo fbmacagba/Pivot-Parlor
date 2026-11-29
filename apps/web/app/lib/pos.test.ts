@@ -14,6 +14,9 @@ const QUOTE = {
   base_price_pence: 2500,
   deposit_credit_pence: 1250,
   deposit_note: "credited",
+  commission_bearer: "shop",
+  commission_rate: 0.1,
+  retail_commission_rate: 0.2,
 };
 
 interface Seen {
@@ -105,6 +108,8 @@ describe("posLoader in booking mode", () => {
     const data = await load("/admin/pos?booking=b-1");
     expect(data.booking).toBeNull();
     expect(data.bookingError).toBe("This booking has already been paid.");
+    // The screen still needs the id to offer the way back to the booking.
+    expect(data.bookingId).toBe("b-1");
   });
 
   it("gives a plain message when the quote cannot be reached", async () => {
@@ -120,6 +125,7 @@ describe("posLoader in booking mode", () => {
     expect(seen.some((s) => s.path.includes("booking-quote"))).toBe(false);
     expect(data.booking).toBeNull();
     expect(data.bookingError).toBeNull();
+    expect(data.bookingId).toBeNull();
   });
 
   it("carries a developer's shopId into the quote call", async () => {

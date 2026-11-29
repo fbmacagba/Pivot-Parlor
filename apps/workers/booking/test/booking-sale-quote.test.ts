@@ -105,6 +105,18 @@ describe("quoteBookingSale", () => {
     expect(r.quote.depositFeePaidPence).toBe(125);
   });
 
+  it("quotes the shop's commission terms, read as the sale route reads them", async () => {
+    const s = await setup();
+    const id = await booking(s, { startTime: "10:00" });
+    const plain = await quoteBookingSale(env.DB, s.shop, id);
+    expect(plain.ok && plain.quote).toMatchObject({ commissionBearer: "shop", commissionRate: 0.1, retailCommissionRate: 0.1 });
+
+    await env.DB.prepare("INSERT INTO shop_settings (shop_id, commission_bearer) VALUES (?, 'customer')").bind(s.shop).run();
+    await env.DB.prepare("UPDATE shops SET commission_rate = 0.12, retail_commission_rate = 0.25 WHERE id = ?").bind(s.shop).run();
+    const custom = await quoteBookingSale(env.DB, s.shop, id);
+    expect(custom.ok && custom.quote).toMatchObject({ commissionBearer: "customer", commissionRate: 0.12, retailCommissionRate: 0.25 });
+  });
+
   it("an in-progress booking is quoted too", async () => {
     const s = await setup();
     const r = await quoteBookingSale(env.DB, s.shop, await booking(s, { status: "in_progress" }));
@@ -233,6 +245,9 @@ describe("GET /booking/shops/:shop/sales/booking-quote/:id", () => {
         base_price_pence: 2500,
         deposit_credit_pence: 1250,
         deposit_note: "credited",
+        commission_bearer: "shop",
+        commission_rate: 0.1,
+        retail_commission_rate: 0.1,
       },
     });
     expect((await dispatch("GET", path)).status).toBe(401);

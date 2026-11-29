@@ -322,6 +322,23 @@ describe("POST /booking/shops/:shopId/sales with a booking_id", () => {
     expect(await bookingRow(id)).toEqual({ status: "completed", amount_pence: total, commission_pence: COMMISSION_ON_2500 });
   });
 
+  it("a customer-bears shop with a deposit, an extra, a discount and a tip: the due amount agrees with the till", async () => {
+    const t = await setup();
+    await env.DB.prepare("INSERT INTO shop_settings (shop_id, commission_bearer) VALUES (?, 'customer')").bind(t.shop).run();
+    const id = await booking(t);
+    const product = await seedProduct(t.shop, { retailPence: 1000, costPence: 300, stock: 5 });
+    const sale = await takeOk(t, id, {
+      items: [{ type: "product", productId: product, quantity: 1, staffId: t.staff }],
+      tip_pence: 200,
+      discount_pence: 100,
+    });
+    // The same literal figures are asserted by bookingTotals in the website's
+    // bookingMode.test.ts ("agrees with the booking worker"): booked 2500
+    // (service rate 0.1), product 1000 (retail rate 0.2), discount 100, tip
+    // 200, deposit 1250 -> fee 437, total 4037, due now 2787.
+    expect(sale).toMatchObject({ commission_pence: 437, total_pence: 4037, deposit_credit_pence: 1250, due_now_pence: 2787 });
+  });
+
   it("nothing to pay completes the booking with no tender transaction", async () => {
     const t = await setup();
     // Any tender is accepted when nothing is due; the sale is recorded as cash.

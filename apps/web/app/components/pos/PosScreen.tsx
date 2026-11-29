@@ -44,6 +44,7 @@ export function PosScreen({
   shopId,
   booking = null,
   bookingError = null,
+  bookingId = null,
   services,
   products,
   staff,
@@ -61,6 +62,8 @@ export function PosScreen({
   booking?: PosBooking | null;
   /** Why the ?booking= quote was refused, shown above an ordinary till. */
   bookingError?: string | null;
+  /** The id in ?booking=, kept when the quote is refused so the way back still works. */
+  bookingId?: string | null;
   services: PosService[];
   products: PosProduct[];
   staff: PosStaff[];
@@ -136,7 +139,11 @@ export function PosScreen({
   const itemCount = cart.reduce((sum, l) => sum + l.quantity, 0);
   const shownCount = itemCount + (booking ? 1 : 0);
   // In booking mode the totals carry the booked service and the deposit.
-  const bookingDue = booking ? bookingTotals(booking, subtotalPence, discount, tip) : null;
+  const extras = cart.reduce(
+    (sum, l) => (l.type === "service" ? { ...sum, servicesPence: sum.servicesPence + l.unit_pence * l.quantity } : { ...sum, retailPence: sum.retailPence + l.unit_pence * l.quantity }),
+    { servicesPence: 0, retailPence: 0 },
+  );
+  const bookingDue = booking ? bookingTotals(booking, extras, discount, tip) : null;
   const totals = bookingDue ?? posTotals(subtotalPence, discount, tip);
   const toCollectPence = bookingDue ? bookingDue.dueNowPence : totals.totalPence;
   // Nothing left to pay: the server records the sale as cash whatever is sent.
@@ -145,7 +152,15 @@ export function PosScreen({
   const deposit = booking ? depositLine(booking) : null;
   const bookingsHref = withShopId(role === "admin" ? "/admin/bookings" : "/staff/bookings", shopId);
   const counterHref = withShopId(role === "admin" ? "/admin/pos" : "/staff/pos", shopId);
-  const bookingHref = booking && role === "staff" ? withShopId(`/staff/bookings/${booking.booking_id}`, shopId) : bookingsHref;
+  const openBookingId = booking?.booking_id ?? bookingId;
+  const bookingHref = openBookingId && role === "staff" ? withShopId(`/staff/bookings/${openBookingId}`, shopId) : bookingsHref;
+  // The quote was refused: this is not a till to ring a sale on, only a way back.
+  const blocked = Boolean(bookingError) && !sale;
+  const clearCart = () => {
+    setCart([]);
+    setDiscount("");
+    setTip("");
+  };
 
   const query = search.trim().toLowerCase();
   const matches = (...fields: Array<string | null | undefined>) =>
@@ -191,6 +206,7 @@ export function PosScreen({
             </p>
             <Link
               to={counterHref}
+              onClick={clearCart}
               className="tap-target inline-flex items-center text-sm text-gold underline underline-offset-4 hover:text-gold/80"
             >
               Leave booking
@@ -199,13 +215,30 @@ export function PosScreen({
         )}
       </div>
 
-      {bookingError && !booking && (
-        <p role="alert" className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-          {bookingError}
-        </p>
-      )}
 
-      {sale ? (
+      {blocked ? (
+        <div className="max-w-xl space-y-3 rounded-xl border border-red-500/30 bg-red-500/10 p-4">
+          <p role="alert" className="text-sm text-red-200">{bookingError}</p>
+          {error && <p role="alert" className="text-sm text-red-200">{error}</p>}
+          <div className="flex flex-wrap gap-4">
+            {openBookingId && (
+              <Link
+                to={bookingHref}
+                className="tap-target inline-flex items-center text-sm text-gold underline underline-offset-4 hover:text-gold/80"
+              >
+                Back to the booking
+              </Link>
+            )}
+            <Link
+              to={counterHref}
+              onClick={clearCart}
+              className="tap-target inline-flex items-center text-sm text-gold underline underline-offset-4 hover:text-gold/80"
+            >
+              Open the till without this booking
+            </Link>
+          </div>
+        </div>
+      ) : sale ? (
         <SaleResultPanel
           // A new sale is a new panel: its own polling clock and dialogs.
           key={sale.id}
@@ -341,6 +374,7 @@ export function PosScreen({
             {/* Cart + checkout */}
             <Form
               ref={cartRef}
+              key={booking?.booking_id ?? "counter"}
               id={CART_ID}
               tabIndex={-1}
               method="post"
@@ -478,6 +512,9 @@ export function PosScreen({
                 {totals.tipPence !== null && totals.tipPence > 0 && (
                   <Row label="Tip" value={`+${formatPence(totals.tipPence)}`} />
                 )}
+                {bookingDue && bookingDue.serviceFeePence > 0 && (
+                  <Row label="Service fee" value={`+${formatPence(bookingDue.serviceFeePence)}`} />
+                )}
                 {deposit && (
                   <Row label={deposit.label} value={deposit.amountPence > 0 ? `-${formatPence(deposit.amountPence)}` : ""} />
                 )}
@@ -496,7 +533,7 @@ export function PosScreen({
               {error && (
                 <div className="space-y-1">
                   <p className="text-sm text-red-300" role="alert">{error}</p>
-                  {booking && (
+                  {openBookingId && (
                     <Link
                       to={bookingHref}
                       className="tap-target inline-flex items-center text-sm text-gold underline underline-offset-4 hover:text-gold/80"
@@ -672,7 +709,7 @@ function SaleResultPanel({
         {sale.booking_id && (sale.deposit_credit_pence ?? 0) > 0 && (
           <Row label="Deposit already paid" value={`-${formatPence(sale.deposit_credit_pence ?? 0)}`} />
         )}
-        {sale.booking_id && sale.due_now_pence !== undefined && (
+        {sale.booking_id && sale.due_now_pence !== undefined && (awaiting || status === "completed") && (
           <div className="flex items-center justify-between">
             <dt className="font-semibold text-white">{awaiting ? "To pay now" : "Paid now"}</dt>
             <dd className="font-semibold text-gold">{formatPence(sale.due_now_pence)}</dd>

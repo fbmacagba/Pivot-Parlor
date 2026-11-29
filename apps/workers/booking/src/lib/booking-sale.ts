@@ -35,6 +35,31 @@ export interface BookingQuote {
   depositNote: DepositNote;
   /** bw_booking_state.deposit_application_fee_pence when credited, else 0. */
   depositFeePaidPence: number;
+  /** The shop's commission terms, for the till's service-fee line. */
+  commissionBearer: string;
+  commissionRate: number;
+  retailCommissionRate: number;
+}
+
+export interface CommissionTerms {
+  commissionBearer: string;
+  commissionRate: number;
+  retailCommissionRate: number;
+}
+
+/** The shop's commission terms from its `shops` and `shop_settings` rows,
+ *  with the defaults the sale route has always used. One reader for the sale
+ *  and the quote, so the till's fee and the sale's fee cannot drift apart. */
+export function commissionTermsFrom(
+  shopRow: { commission_rate: number; retail_commission_rate: number } | null | undefined,
+  settings: { commission_bearer: string } | null | undefined
+): CommissionTerms {
+  const commissionRate = Number(shopRow?.commission_rate ?? 0.1);
+  return {
+    commissionBearer: settings?.commission_bearer ?? "shop",
+    commissionRate,
+    retailCommissionRate: Number(shopRow?.retail_commission_rate ?? commissionRate),
+  };
 }
 
 export type BookingQuoteResult =
@@ -197,9 +222,19 @@ export async function quoteBookingSale(db: D1Database, shopId: string, bookingId
     decrements_stock: false,
   };
 
+  const shopRow = await db
+    .prepare("SELECT commission_rate, retail_commission_rate FROM shops WHERE id = ?")
+    .bind(shopId)
+    .first<{ commission_rate: number; retail_commission_rate: number }>();
+  const settings = await db
+    .prepare("SELECT commission_bearer FROM shop_settings WHERE shop_id = ? LIMIT 1")
+    .bind(shopId)
+    .first<{ commission_bearer: string }>();
+
   return {
     ok: true,
     quote: {
+      ...commissionTermsFrom(shopRow, settings),
       bookingId: booking.id,
       status: booking.status,
       customerName: booking.customer_name,
