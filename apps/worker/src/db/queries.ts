@@ -3030,6 +3030,21 @@ export async function expireRefundEvidence(
   return expired;
 }
 
+/** Which of these evidence files a refund request still points at. */
+export async function refundEvidenceKeysInUse(db: D1Database, keys: string[]): Promise<Set<string>> {
+  const inUse = new Set<string>();
+  // D1 allows 100 bound values a statement.
+  for (let i = 0; i < keys.length; i += 90) {
+    const chunk = keys.slice(i, i + 90);
+    const { results } = await db
+      .prepare(`SELECT evidence_key FROM refund_requests WHERE evidence_key IN (${chunk.map(() => "?").join(", ")})`)
+      .bind(...chunk)
+      .all<{ evidence_key: string }>();
+    for (const row of results) inUse.add(row.evidence_key);
+  }
+  return inUse;
+}
+
 /** The evidence file attached to a shop's refund request, if any. */
 export async function getRefundRequestEvidence(
   db: D1Database,

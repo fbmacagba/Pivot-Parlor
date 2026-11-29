@@ -5,6 +5,7 @@ import { env } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { runRetentionSweep } from "../src/services/retention";
 import { expireArchiveFiles, SHOP_RECORD_TABLES, SHOP_RECORDS_PREFIX } from "../src/services/shop-archive";
+import { refundEvidenceKeysInUse } from "../src/db/queries";
 import { dispatch } from "./request";
 import { authHeaders, seedShop, seedStaff } from "./helpers";
 import { devToken } from "./audit-helpers";
@@ -178,6 +179,30 @@ describe("archive files leave once their lock has ended", () => {
     expect(await filesUnder(prefix)).toHaveLength(1);
     expect(await expireArchiveFiles(env.AUDIT_ARCHIVE, prefix, 2193, 500, later(2194))).toBe(1);
     expect(await filesUnder(prefix)).toHaveLength(0);
+  });
+
+  it("leaves an old evidence file alone while a refund request still points at it", async () => {
+    const shopId = await seedShop("Evidence Kept Shop");
+    const prefix = `refund-evidence/${shopId}/`;
+    const kept = `${prefix}kept.png`;
+    const orphan = `${prefix}orphan.png`;
+    await env.AUDIT_ARCHIVE.put(kept, "x");
+    await env.AUDIT_ARCHIVE.put(orphan, "x");
+    await env.DB
+      .prepare(
+        `INSERT INTO refund_requests (id, shop_id, kind, sale_id, amount_pence, reason, evidence_key, status, requested_by, requested_at)
+         VALUES (?, ?, 'sale', NULL, 100, 'kept for its own retention', ?, 'approved', 'user-x', datetime('now'))`,
+      )
+      .bind(crypto.randomUUID(), shopId, kept)
+      .run();
+    const later = new Date(Date.now() + 2194 * 86_400_000);
+    const inUse = (keys: string[]) => refundEvidenceKeysInUse(env.DB, keys);
+
+    expect(await expireArchiveFiles(env.AUDIT_ARCHIVE, prefix, 2193, 500, later, 20_000, inUse)).toBe(1);
+    expect(await filesUnder(prefix)).toEqual([kept]);
+    // Without the check the same call would take it: the check is what keeps it.
+    expect(await expireArchiveFiles(env.AUDIT_ARCHIVE, prefix, 2193, 500, later)).toBe(1);
+    expect(await filesUnder(prefix)).toEqual([]);
   });
 
   it("the nightly sweep runs both file sweeps and leaves young files alone", async () => {
