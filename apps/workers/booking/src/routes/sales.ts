@@ -42,6 +42,7 @@ import {
   type SaleLineInput,
 } from "../lib/sales-core.js";
 import { reportError } from "../services/report-error.js";
+import { quoteBookingSale } from "../lib/booking-sale.js";
 import {
   REQUEST_REQUIRED_MESSAGE,
   SELF_APPROVAL_MESSAGE,
@@ -323,6 +324,32 @@ r.get("/:shopId/sales", async (c) => {
     .bind(shopId, from, to)
     .all();
   return c.json({ success: true, data: d1Rows(rows) });
+});
+
+r.get("/:shopId/sales/booking-quote/:bookingId", async (c) => {
+  const shopId = c.req.param("shopId");
+  const bookingId = c.req.param("bookingId");
+  const result = await quoteBookingSale(c.env.DB, shopId, bookingId);
+  if (!result.ok) {
+    return c.json({ success: false, error: result.error }, result.status);
+  }
+  const q = result.quote;
+  return c.json({
+    success: true,
+    data: {
+      booking_id: q.bookingId,
+      status: q.status,
+      customer_name: q.customerName,
+      booking_date: q.bookingDate,
+      start_time: q.startTime,
+      staff_id: q.staffId,
+      service_id: q.baseLine.service_id,
+      service_name: q.baseLine.name,
+      base_price_pence: q.baseLine.unit_price_pence,
+      deposit_credit_pence: q.depositCreditPence,
+      deposit_note: q.depositNote,
+    },
+  });
 });
 
 r.get("/:shopId/sales/:saleId", async (c) => {
