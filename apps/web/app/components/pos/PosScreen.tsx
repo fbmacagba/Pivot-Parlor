@@ -12,6 +12,7 @@ import { StatusBadge } from "~/components/ui/StatusBadge";
 import type { PosActionData, PosProduct, PosSaleResult, PosService, PosStaff } from "~/lib/pos";
 import { usePolling } from "~/lib/usePolling";
 import { posTotals } from "./posTotals";
+import { canVoidSale, saleHeading } from "./saleOutcome";
 
 interface CartLine {
   key: string;
@@ -562,14 +563,14 @@ function SaleResultPanel({
     );
   };
 
-  const canVoidNow = canVoid && !voided && !(sale.tender_type === "stripe" && paid);
+  const canVoidNow = canVoid && canVoidSale(status, sale.tender_type);
   const tookMoney = sale.tender_type !== "stripe" && paid;
 
   return (
     <div className="max-w-xl space-y-4 rounded-xl border border-white/10 bg-dark-100 p-6">
       <div className="flex items-center justify-between gap-3">
         <h2 className="font-heading text-lg font-bold text-white">
-          {voided ? "Sale voided" : paid ? "Sale complete" : "Awaiting payment"}
+          {saleHeading(status)}
         </h2>
         {/* role=status: a payment landing is announced, not only recoloured */}
         <span role="status">
