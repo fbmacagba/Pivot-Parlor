@@ -28,7 +28,7 @@ function sale(over: Partial<SaleDetail> = {}): SaleDetail {
     total_pence: 3500,
     deposit_credit_pence: 1250,
     deposit_note: "credited",
-    refund_limits: { services_pence: 1250, retail_pence: 1000 },
+    refund_limits: { services_pence: 1250, retail_pence: 1000, total_pence: 2250 },
     tender_type: "cash",
     status: "completed",
     created_at: "2099-12-02 10:00:00",
@@ -60,6 +60,16 @@ describe("RefundPanel", () => {
     expect(html).toContain(SENTENCE);
   });
 
+  it("bounds the refundable figure to the whole room left on the sale", () => {
+    const html = render(sale({ refund_limits: { services_pence: 1250, retail_pence: 1000, total_pence: 1500 } }));
+    expect(html).toContain("£15.00 refundable");
+  });
+
+  it("puts the deposit sentence outside the definition list", () => {
+    const html = render(sale());
+    expect(html.indexOf(SENTENCE)).toBeGreaterThan(html.indexOf("</dl>"));
+  });
+
   it("says when the deposit was refunded or disputed", () => {
     expect(render(sale({ deposit_note: "refunded" }))).toContain("Deposit refunded");
     expect(render(sale({ deposit_note: "disputed" }))).toContain("Deposit disputed");
@@ -74,7 +84,7 @@ describe("RefundPanel", () => {
   });
 
   it("shows the nothing-left state when the limits are spent", () => {
-    const html = render(sale({ refund_limits: { services_pence: 0, retail_pence: 0 } }));
+    const html = render(sale({ refund_limits: { services_pence: 0, retail_pence: 0, total_pence: 0 } }));
     expect(html).toContain("This sale is fully refunded.");
     expect(html).toContain("£0.00 refundable");
   });

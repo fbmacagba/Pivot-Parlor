@@ -885,9 +885,44 @@ describe("the sale detail's refund limits", () => {
     const id = await booking(t);
     const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
     const sale = await ring(t, id, { items: [{ type: "product", productId: product, quantity: 1 }] });
-    expect(await limits(t, sale.id)).toEqual({ services_pence: 1250, retail_pence: 1000 });
+    expect(await limits(t, sale.id)).toEqual({ services_pence: 1250, retail_pence: 1000, total_pence: 2250 });
     await refund(t, sale.id, [{ sale_item_id: await lineId(sale.id, t.service), quantity: 1 }]);
-    expect(await limits(t, sale.id)).toEqual({ services_pence: 0, retail_pence: 1000 });
+    expect(await limits(t, sale.id)).toEqual({ services_pence: 0, retail_pence: 1000, total_pence: 1000 });
+  });
+
+  it("the parts are not bounded by money refunded without lines; the whole room is sent beside them", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const product = await seedProduct(t.shop, { retailPence: 1000, stock: 5 });
+    const sale = await ring(t, id, { tender: "stripe", items: [{ type: "product", productId: product, quantity: 1 }] });
+    const paid = await postEvent({
+      id: evtId(),
+      type: "payment_intent.succeeded",
+      data: { object: { id: salePi(sale.id), metadata: { saleId: sale.id, shopId: t.shop, type: "sale", bookingId: id } } },
+    });
+    expect(paid.status).toBe(200);
+    // 750 of the 2250 QR charge refunded in the Stripe dashboard, with no lines.
+    const dashboard = await postEvent({
+      id: evtId(),
+      type: "charge.refunded",
+      data: {
+        object: {
+          payment_intent: salePi(sale.id),
+          amount: 2250,
+          amount_refunded: 750,
+          refunds: { data: [{ id: `re_dash_${sale.id.slice(0, 8)}` }] },
+        },
+      },
+    });
+    expect(dashboard.status).toBe(200);
+    expect(await saleRow(sale.id)).toMatchObject({ refunded_pence: 750 });
+    expect(await limits(t, sale.id)).toEqual({ services_pence: 1250, retail_pence: 1000, total_pence: 1500 });
+
+    // The panel caps a service-only selection at 1250; the server prices it the same.
+    const filed = await fileRefund(t, sale.id, [{ sale_item_id: await lineId(sale.id, t.service), quantity: 1 }]);
+    const body = (await filed.json()) as { error?: string; data: { amount_pence: number } };
+    expect(filed.status, body.error).toBe(201);
+    expect(body.data.amount_pence).toBe(1250);
   });
 
   it("a counter sale has no refund limits", async () => {

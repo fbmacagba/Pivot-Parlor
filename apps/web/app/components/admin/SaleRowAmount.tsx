@@ -5,6 +5,15 @@ import { formatPence } from "@repo/utils";
  * deposit a booking sale had already been credited. A sale without a deposit
  * shows its whole total, as before.
  */
+/** The amount a refund link names: what the row shows, i.e. the money taken at the till. */
+export function refundLinkLabel(
+  prefix: string,
+  sale: { total_pence: number; deposit_credit_pence?: number },
+  time: string
+): string {
+  return `${prefix} ${formatPence(sale.total_pence - (sale.deposit_credit_pence ?? 0))} sale at ${time}`;
+}
+
 export function SaleRowAmount({ total_pence, deposit_credit_pence }: { total_pence: number; deposit_credit_pence?: number }) {
   const credit = deposit_credit_pence ?? 0;
   return (

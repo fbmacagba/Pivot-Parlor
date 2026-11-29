@@ -501,7 +501,7 @@ r.get("/:shopId/sales/:saleId", async (c) => {
   const sale = await db
     .prepare("SELECT * FROM sales WHERE id = ? AND shop_id = ? LIMIT 1")
     .bind(saleId, shopId)
-    .first<Record<string, unknown>>();
+    .first<Record<string, unknown> & TillRoomSale>();
   if (!sale) {
     return c.json({ success: false, error: "Sale not found" }, 404);
   }
@@ -512,7 +512,7 @@ r.get("/:shopId/sales/:saleId", async (c) => {
        FROM sale_items WHERE sale_id = ? ORDER BY created_at`
     )
     .bind(saleId)
-    .all();
+    .all<TillRoomItem>();
   const returns = await db
     .prepare(
       `SELECT id, refund_pence, commission_reversal_pence, tender_type, status, reason, created_at, completed_at
@@ -534,17 +534,16 @@ r.get("/:shopId/sales/:saleId", async (c) => {
     else if (tx?.status === "refunded" || tx?.status === "disputed") depositNote = tx.status;
   }
   // What each part can still refund at the till; null when no deposit was credited.
-  let refundLimits: { services_pence: number; retail_pence: number } | null = null;
+  let refundLimits: { services_pence: number; retail_pence: number; total_pence: number } | null = null;
   if (Number(sale.deposit_credit_pence ?? 0) > 0) {
-    const room = await tillRefundRoom(
-      db,
-      shopId,
-      saleId,
-      sale as unknown as Parameters<typeof tillRefundRoom>[3],
-      (items.results ?? []) as unknown as Array<{ item_type: string; line_total_pence: number }>
-    );
-    const bounded = boundToWhole(room.remaining.servicesPence, room.remaining.retailPence, room.wholeRemainingPence);
-    refundLimits = { services_pence: bounded.servicesPence, retail_pence: bounded.retailPence };
+    const room = await tillRefundRoom(db, shopId, saleId, sale, items.results ?? []);
+    // The parts are sent unbounded: the whole room bounds the SELECTED sum, as
+    // priceSaleRefund does, and the panel does the same with total_pence.
+    refundLimits = {
+      services_pence: room.remaining.servicesPence,
+      retail_pence: room.remaining.retailPence,
+      total_pence: room.wholeRemainingPence,
+    };
   }
   return c.json({
     success: true,
@@ -631,12 +630,20 @@ async function refundedByPart(db: D1Database, shopId: string, saleId: string): P
  * (a Stripe dashboard refund), and the parts' rounding can sit a penny above
  * it; any excess comes off the services first.
  */
+type TillRoomSale = {
+  subtotal_pence: number;
+  discount_pence: number;
+  refunded_pence: number;
+  deposit_credit_pence: number;
+};
+type TillRoomItem = { item_type: string; line_total_pence: number };
+
 async function tillRefundRoom(
   db: D1Database,
   shopId: string,
   saleId: string,
-  sale: { subtotal_pence: number; discount_pence: number; refunded_pence: number; deposit_credit_pence: number },
-  items: Array<{ item_type: string; line_total_pence: number }>
+  sale: TillRoomSale,
+  items: TillRoomItem[]
 ): Promise<{ tillParts: TillParts; remaining: TillParts; wholeRemainingPence: number }> {
   const depositCreditPence = Number(sale.deposit_credit_pence);
   let servicesValue = 0;

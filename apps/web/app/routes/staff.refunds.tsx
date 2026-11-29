@@ -11,7 +11,7 @@ import { formatPence } from "@repo/utils";
 import { ErrorScreen } from "~/components/ErrorScreen";
 import { AddEvidence } from "~/components/admin/AddEvidence";
 import { RefundPanel } from "~/components/admin/RefundPanel";
-import { SaleRowAmount } from "~/components/admin/SaleRowAmount";
+import { SaleRowAmount, refundLinkLabel } from "~/components/admin/SaleRowAmount";
 import { tenderLabel } from "~/components/admin/salesSummary";
 import { Button } from "~/components/ui/Button";
 import { Input } from "~/components/ui/Input";
@@ -132,7 +132,7 @@ export default function StaffRefunds() {
                         <Link
                           to={`/staff/refunds${baseQuery}${baseQuery ? "&" : "?"}sale=${sale.id}`}
                           className="tap-target flex items-center gap-1 rounded-lg border border-white/10 px-3 py-1.5 text-xs text-white/70 transition-colors hover:bg-white/5 hover:text-white"
-                          aria-label={`Ask for a refund on the ${formatPence(sale.total_pence)} sale at ${time}`}
+                          aria-label={refundLinkLabel("Ask for a refund on the", sale, time)}
                         >
                           <Undo2 className="h-3 w-3" aria-hidden /> Ask for refund
                         </Link>

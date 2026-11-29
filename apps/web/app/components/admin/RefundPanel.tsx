@@ -67,7 +67,7 @@ export function RefundPanel({ shopId, detail, closeHref, reviewHref, requestPend
   const limits = detail.refund_limits ?? null;
   // A booking sale refunds only what the till took, part by part; any other sale as before.
   const refundable = limits
-    ? limits.services_pence + limits.retail_pence
+    ? Math.min(limits.services_pence + limits.retail_pence, limits.total_pence)
     : detail.subtotal_pence - detail.discount_pence - detail.refunded_pence;
   const amount = refundAmountPence(detail, lines, limits);
   const reasonProblem = refundReasonProblem(reason);
@@ -122,25 +122,27 @@ export function RefundPanel({ shopId, detail, closeHref, reviewHref, requestPend
       )}
 
       {depositCredit > 0 && (
-        <dl className="mb-4 space-y-1 text-xs text-white/70">
-          <div className="flex justify-between gap-4">
-            <dt>
-              {detail.deposit_note === "refunded"
-                ? "Deposit refunded"
-                : detail.deposit_note === "disputed"
-                  ? "Deposit disputed"
-                  : "Deposit already paid"}
-            </dt>
-            <dd>-{formatPence(depositCredit)}</dd>
-          </div>
-          <div className="flex justify-between gap-4 font-semibold text-white">
-            <dt>Paid at the till</dt>
-            <dd>{formatPence(detail.total_pence - depositCredit)}</dd>
-          </div>
-          <p className="pt-1 text-white/60">
+        <>
+          <dl className="mb-4 space-y-1 text-xs text-white/70">
+            <div className="flex justify-between gap-4">
+              <dt>
+                {detail.deposit_note === "refunded"
+                  ? "Deposit refunded"
+                  : detail.deposit_note === "disputed"
+                    ? "Deposit disputed"
+                    : "Deposit already paid"}
+              </dt>
+              <dd>-{formatPence(depositCredit)}</dd>
+            </div>
+            <div className="flex justify-between gap-4 font-semibold text-white">
+              <dt>Paid at the till</dt>
+              <dd>{formatPence(detail.total_pence - depositCredit)}</dd>
+            </div>
+          </dl>
+          <p className="mb-4 text-xs text-white/60">
             The deposit is not refunded from here. Refunds are limited to what was paid at the till.
           </p>
-        </dl>
+        </>
       )}
 
       {detail.returns.length > 0 && (

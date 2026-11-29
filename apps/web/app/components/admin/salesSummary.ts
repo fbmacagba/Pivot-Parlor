@@ -79,6 +79,8 @@ export interface RefundSale {
 export interface RefundLimits {
   services_pence: number;
   retail_pence: number;
+  /** The whole room left on the sale; bounds the chosen lines' sum, as the server does. */
+  total_pence: number;
 }
 
 /**
@@ -89,7 +91,8 @@ export interface RefundLimits {
  *
  * A booking sale comes with `limits`: the lines are priced the same way, then
  * each part (services, products) is capped at what the till can still refund
- * for it, as the server does.
+ * for it, then the sum is bounded to the whole room left (any excess comes off
+ * the services first), as the server does.
  */
 export function refundAmountPence(
   sale: RefundSale,
@@ -110,7 +113,12 @@ export function refundAmountPence(
     else retail += priced;
   }
   if (limits) {
-    return Math.min(services, Math.max(0, limits.services_pence)) + Math.min(retail, Math.max(0, limits.retail_pence));
+    const cappedServices = Math.min(services, Math.max(0, limits.services_pence));
+    const cappedRetail = Math.min(retail, Math.max(0, limits.retail_pence));
+    const excess = cappedServices + cappedRetail - Math.max(0, limits.total_pence);
+    if (excess <= 0) return cappedServices + cappedRetail;
+    const fromServices = Math.min(excess, cappedServices);
+    return cappedServices - fromServices + (cappedRetail - (excess - fromServices));
   }
   const refundable = sale.subtotal_pence - sale.discount_pence - sale.refunded_pence;
   return Math.max(0, Math.min(total, refundable));
