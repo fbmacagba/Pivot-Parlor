@@ -33,6 +33,7 @@ import {
   deleteStaleContacts,
   deleteStaleWaitlist,
   expireRefundEvidence,
+  refundEvidenceKeysInUse,
   pruneAiUsageLog,
 } from "../db/queries.js";
 
@@ -87,9 +88,15 @@ export async function runRetentionSweep(
     // Files in the locked bucket that no row points at any more: a deleted
     // shop's evidence files and its archived money records. Each goes the day
     // after its lock ends (the lock is AUDIT_RETENTION_DAYS from upload).
+    // An evidence file a refund request still points at is not this sweep's
+    // to remove: its request's own retention (above) runs from the decision,
+    // which is later than the upload.
     [
       "refund_evidence_files_expired",
-      () => expireArchiveFiles(bucket, "refund-evidence/", AUDIT_RETENTION_DAYS + 1, maxPerTable),
+      () =>
+        expireArchiveFiles(bucket, "refund-evidence/", AUDIT_RETENTION_DAYS + 1, maxPerTable, new Date(), undefined, (keys) =>
+          refundEvidenceKeysInUse(db, keys),
+        ),
     ],
     [
       "shop_records_expired",

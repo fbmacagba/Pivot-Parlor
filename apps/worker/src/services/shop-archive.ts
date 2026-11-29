@@ -172,6 +172,8 @@ export async function archiveShopRecords(
  * Delete files under `prefix` that were stored more than `olderThanDays` ago.
  * Looks at no more than `maxListed` files a run and deletes no more than
  * `maxDeleted`, so one night's work is bounded. Returns how many it deleted.
+ * `inUse`, when given, is asked which of the old files something still needs;
+ * those are left alone.
  */
 export async function expireArchiveFiles(
   bucket: R2Bucket,
@@ -180,6 +182,7 @@ export async function expireArchiveFiles(
   maxDeleted: number,
   now: Date = new Date(),
   maxListed = 20_000,
+  inUse?: (keys: string[]) => Promise<Set<string>>,
 ): Promise<number> {
   const cutoff = now.getTime() - olderThanDays * 86_400_000;
   let listed = 0;
@@ -188,10 +191,9 @@ export async function expireArchiveFiles(
   do {
     const page = await bucket.list({ prefix, cursor, limit: 1000 });
     listed += page.objects.length;
-    const due = page.objects
-      .filter((o) => o.uploaded.getTime() < cutoff)
-      .map((o) => o.key)
-      .slice(0, maxDeleted - deleted);
+    const old = page.objects.filter((o) => o.uploaded.getTime() < cutoff).map((o) => o.key);
+    const kept = inUse && old.length ? await inUse(old) : null;
+    const due = (kept ? old.filter((k) => !kept.has(k)) : old).slice(0, maxDeleted - deleted);
     if (due.length) await bucket.delete(due);
     deleted += due.length;
     cursor = page.truncated ? page.cursor : undefined;
