@@ -45,9 +45,9 @@ import {
 import { reportError } from "../services/report-error.js";
 import { sendReviewRequest } from "../services/review-request.js";
 import {
-  ALREADY_PAID_MESSAGE,
   DISCOUNT_BELOW_DEPOSIT,
   completeBookingStatements,
+  lostClaimRefusal,
   quoteBookingSale,
   type BookingQuote,
 } from "../lib/booking-sale.js";
@@ -140,7 +140,7 @@ r.post("/:shopId/sales", async (c) => {
       .first<{ id: string }>();
     if (!staff) return c.json({ success: false, error: "Staff member not found for this shop" }, 400);
   }
-  const saleStaffId = body.staff_id ?? quote?.staffId ?? null;
+  const saleStaffId = body.staff_id || quote?.staffId || null;
 
   const { servicesPence, retailPence } = sumByType(lines);
   const subtotalPence = servicesPence + retailPence;
@@ -223,9 +223,10 @@ r.post("/:shopId/sales", async (c) => {
       { action: "pos.sale", shopId, entityType: "sale", entityId: saleId },
       async (): Promise<Response> => {
   // A booking is claimed first, as the old appointment checkout does: the
-  // guarded flip to completed, so a double press loses here (409) before it
-  // touches stock. Any failure after the claim puts the booking back to the
-  // status the quote read. The rest of the completion rides in the sale batch.
+  // guarded flip to completed, so a double press, or a booking or deposit
+  // that changed since the quote, loses here before it touches stock. Any
+  // failure after the claim puts the booking back to the status the quote
+  // read. The rest of the completion rides in the sale batch.
   const completion = quote
     ? completeBookingStatements(db, {
         shopId,
@@ -233,6 +234,8 @@ r.post("/:shopId/sales", async (c) => {
         totalPence: customerTotalPence,
         commissionPence,
         nowIso: new Date().toISOString(),
+        // The credit stands only while the deposit is still captured.
+        requireCapturedDeposit: quote.depositCreditPence > 0,
       })
     : [];
   const reopenBooking = async (): Promise<void> => {
@@ -250,7 +253,8 @@ r.post("/:shopId/sales", async (c) => {
   if (quote) {
     const flip = await completion[0]!.run();
     if ((flip.meta?.changes ?? 0) !== 1) {
-      return c.json({ success: false, error: ALREADY_PAID_MESSAGE }, 409);
+      const lost = await lostClaimRefusal(db, shopId, quote.bookingId);
+      return c.json({ success: false, error: lost.error }, lost.status);
     }
   }
 

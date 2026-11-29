@@ -43,15 +43,15 @@ async function setup(): Promise<Seed> {
 
 let slot = 0;
 
-async function booking(s: Seed, customerName = "Sam Carter"): Promise<string> {
+async function booking(s: Seed, customerName = "Sam Carter", customerEmail = "sam@test.local"): Promise<string> {
   const id = crypto.randomUUID();
   const hour = String(9 + (slot++ % 10)).padStart(2, "0");
   await env.DB.prepare(
     `INSERT INTO bookings (id, shop_id, staff_id, service_id, customer_name, customer_email,
        booking_date, start_time, end_time, status, amount_pence)
-     VALUES (?, ?, ?, ?, ?, 'sam@test.local', '2099-12-02', ?, ?, 'confirmed', 2500)`
+     VALUES (?, ?, ?, ?, ?, ?, '2099-12-02', ?, ?, 'confirmed', 2500)`
   )
-    .bind(id, s.shop, s.staff, s.service, customerName, `${hour}:00`, `${hour}:30`)
+    .bind(id, s.shop, s.staff, s.service, customerName, customerEmail, `${hour}:00`, `${hour}:30`)
     .run();
   return id;
 }
@@ -120,6 +120,16 @@ describe("sendReviewRequest", () => {
     const sent = captureEmails();
     await sendReviewRequest(withKey as never, s.shop, id);
     expect(sent).toEqual([]);
+  });
+
+  it("skips a walk-in's placeholder address without reporting an error", async () => {
+    const s = await setup();
+    const id = await booking(s, "Walk-in", `walkin+${crypto.randomUUID().slice(0, 8)}@pivotparlor.invalid`);
+    const sent = captureEmails();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    await sendReviewRequest(withKey as never, s.shop, id);
+    expect(sent).toEqual([]);
+    expect(logged).not.toHaveBeenCalled();
   });
 
   it("reports a Resend failure and never throws", async () => {

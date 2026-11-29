@@ -1,6 +1,6 @@
 // Shared transactional-email template helpers, used by both the main worker
 // (reminder, EOD, verification, review emails) and the booking worker
-// (confirmation email). Email HTML has hard client constraints that normal
+// (confirmation and review emails). Email HTML has hard client constraints that normal
 // web markup does not:
 //   - Gmail strips display:flex, so all layout is <table> based.
 //   - <style> blocks are unreliable (stripped on forward, ignored by Outlook),
@@ -187,4 +187,52 @@ export function emailBaseLayout(
 </table>
 </body>
 </html>`;
+}
+
+// ─── Review request ───────────────────────────────────────────────────────────
+
+export interface ReviewRequestEmailData {
+  customer_name: string;
+  service_name: string;
+  shop_name: string;
+  shop_slug: string;
+  booking_id: string;
+}
+
+/** Text for an HTML body or a quoted attribute value. */
+export function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * The review-request email body. One template for both workers, so "Mark as
+ * completed" (API worker) and Take payment (booking worker) send the same
+ * email. customer_name comes from the public booking form, so every value is
+ * escaped (and the link's parts URL-encoded).
+ */
+export function reviewRequestHtml(d: ReviewRequestEmailData): string {
+  const reviewUrl = `https://pivotparlor.com/${encodeURIComponent(d.shop_slug)}?review=${encodeURIComponent(d.booking_id)}`;
+  const shopName = escapeHtml(d.shop_name);
+  return emailBaseLayout(
+    emailHeader(
+      "⭐ How was your visit?",
+      `Hi ${escapeHtml(d.customer_name)}, we hope you enjoyed your appointment.`,
+    ) +
+      emailBodySection(
+        `<p style="font-size:14px;line-height:1.6;color:${COLORS.muted};margin:0 0 20px;font-family:${FONT_STACK};">
+        You recently had <strong style="color:${COLORS.text};">${escapeHtml(d.service_name)}</strong> at
+        <strong style="color:${COLORS.text};">${shopName}</strong>. We'd love to hear how it went.
+      </p>` +
+          emailButton(reviewUrl, "Leave a review →") +
+          emailNote(
+            "Takes less than a minute. Your feedback helps the shop improve.",
+          ),
+      ),
+    shopName,
+  );
 }

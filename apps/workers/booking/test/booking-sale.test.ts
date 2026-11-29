@@ -392,6 +392,56 @@ describe("POST /booking/shops/:shopId/sales with a booking_id", () => {
     expect(await salesFor(id)).toBe(1);
   });
 
+  it("a deposit refunded between the quote and the claim is not credited", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const res = await take(
+      t,
+      id,
+      {},
+      racingFlip(async () => {
+        await env.DB.prepare("UPDATE bw_transactions SET status = 'refunded' WHERE booking_id = ? AND type = 'deposit'")
+          .bind(id)
+          .run();
+      })
+    );
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      success: false,
+      error: "The deposit changed while payment was being taken. Open Take payment again.",
+    });
+    await expectUntouched(id);
+    expect(await depositTx(id)).toEqual({ sale_id: null, status: "refunded" });
+
+    // Opened again, the full price is due.
+    const sale = await takeOk(t, id);
+    expect(sale).toMatchObject({ deposit_credit_pence: 0, due_now_pence: 2500 });
+  });
+
+  it("a booking cancelled between the quote and the claim is answered as not open", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const res = await take(
+      t,
+      id,
+      {},
+      racingFlip(async () => {
+        await env.DB.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").bind(id).run();
+      })
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ success: false, error: NOT_OPEN_MESSAGE });
+    expect(await salesFor(id)).toBe(0);
+    expect((await bookingRow(id))?.status).toBe("cancelled");
+  });
+
+  it("a staff_id left empty records the booking's staff member", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const sale = await takeOk(t, id, { staff_id: "" });
+    expect((await saleRow(sale.id))?.staff_id).toBe(t.staff);
+  });
+
   it("a stock shortage leaves the booking open", async () => {
     const t = await setup();
     const product = await seedProduct(t.shop, { stock: 0 });
@@ -484,12 +534,23 @@ describe("POST /booking/shops/:shopId/sales with a booking_id", () => {
     expect((await bookingRow(theirs))?.status).toBe("confirmed");
   });
 
-  it("a booking_id that is not text is refused", async () => {
+  it("a booking_id that is not text, or is empty, is refused", async () => {
     const t = await setup();
     const product = await seedProduct(t.shop, { stock: 5 });
-    const res = await take(t, undefined, { booking_id: 42, items: [{ type: "product", productId: product, quantity: 1 }] });
-    expect(res.status).toBe(400);
+    for (const bookingId of [42, "", "   "]) {
+      const res = await take(t, undefined, {
+        booking_id: bookingId,
+        items: [{ type: "product", productId: product, quantity: 1 }],
+      });
+      expect(res.status, JSON.stringify(bookingId)).toBe(400);
+      expect(await res.json(), JSON.stringify(bookingId)).toEqual({
+        success: false,
+        error: "booking_id must be a non-empty string",
+      });
+    }
     expect(await stockQty(t.shop, product)).toBe(5);
+    const sales = await env.DB.prepare("SELECT COUNT(*) AS n FROM sales WHERE shop_id = ?").bind(t.shop).first<{ n: number }>();
+    expect(sales?.n).toBe(0);
   });
 
   it("a counter sale without booking_id is unchanged", async () => {

@@ -17,6 +17,8 @@ export const DEPOSIT_NEEDS_CHECKING = "This booking's deposit record needs check
 
 export const DISCOUNT_BELOW_DEPOSIT = "The discount cannot take the total below the deposit already paid.";
 
+export const DEPOSIT_CHANGED = "The deposit changed while payment was being taken. Open Take payment again.";
+
 export type DepositNote = "none" | "credited" | "refunded" | "disputed";
 
 export interface BookingQuote {
@@ -61,6 +63,19 @@ interface StateRow {
 
 const refuse = (status: 400 | 404 | 409, error: string): BookingQuoteResult => ({ ok: false, status, error });
 
+/** One live sale per booking: a pending, completed, refunded or disputed sale
+ *  already holds it (a voided one does not). */
+async function hasLiveSale(db: D1Database, shopId: string, bookingId: string): Promise<boolean> {
+  const liveSale = await db
+    .prepare(
+      `SELECT id FROM sales
+       WHERE booking_id = ? AND shop_id = ? AND status IN ('pending','completed','refunded','disputed') LIMIT 1`
+    )
+    .bind(bookingId, shopId)
+    .first<{ id: string }>();
+  return liveSale !== null;
+}
+
 export async function quoteBookingSale(db: D1Database, shopId: string, bookingId: string): Promise<BookingQuoteResult> {
   const booking = await db
     .prepare(
@@ -74,14 +89,7 @@ export async function quoteBookingSale(db: D1Database, shopId: string, bookingId
   if (!booking) return refuse(404, NOT_FOUND_MESSAGE);
   if (booking.status !== "confirmed" && booking.status !== "in_progress") return refuse(400, NOT_OPEN_MESSAGE);
 
-  const liveSale = await db
-    .prepare(
-      `SELECT id FROM sales
-       WHERE booking_id = ? AND shop_id = ? AND status IN ('pending','completed','refunded','disputed') LIMIT 1`
-    )
-    .bind(bookingId, shopId)
-    .first<{ id: string }>();
-  if (liveSale) return refuse(409, ALREADY_PAID_MESSAGE);
+  if (await hasLiveSale(db, shopId, bookingId)) return refuse(409, ALREADY_PAID_MESSAGE);
 
   const state = await db
     .prepare(
@@ -159,7 +167,10 @@ export async function quoteBookingSale(db: D1Database, shopId: string, bookingId
 
 /** Statements that complete an open booking for a sale. The first is the
  *  guarded flip (confirmed|in_progress -> completed); callers check its
- *  changes === 1.
+ *  changes === 1. With `requireCapturedDeposit` (the sale credits a deposit)
+ *  the flip also needs the booking's deposit, the latest booking-only deposit
+ *  transaction as the quote reads it, to be still `captured`, so a deposit
+ *  refunded or disputed after the quote is never credited.
  *
  *  The statements after it are not guarded: they must commit only once the
  *  flip has changed the booking. The till sale runs the flip on its own as
@@ -170,15 +181,30 @@ export async function quoteBookingSale(db: D1Database, shopId: string, bookingId
  *  is: it stays a booking-only row (spec "What is recorded"). */
 export function completeBookingStatements(
   db: D1Database,
-  a: { shopId: string; bookingId: string; totalPence: number; commissionPence: number; nowIso: string }
+  a: {
+    shopId: string;
+    bookingId: string;
+    totalPence: number;
+    commissionPence: number;
+    nowIso: string;
+    requireCapturedDeposit: boolean;
+  }
 ): D1PreparedStatement[] {
   return [
     db
       .prepare(
         `UPDATE bookings SET status = 'completed'
-         WHERE id = ? AND shop_id = ? AND status IN ('confirmed', 'in_progress')`
+         WHERE id = ?1 AND shop_id = ?2 AND status IN ('confirmed', 'in_progress')
+           AND (?3 = 0 OR EXISTS (
+             SELECT 1 FROM (
+               SELECT status, sale_id FROM bw_transactions
+               WHERE booking_id = ?1 AND shop_id = ?2 AND type = 'deposit'
+               ORDER BY created_at DESC, rowid DESC LIMIT 1
+             ) AS deposit
+             WHERE deposit.status = 'captured' AND deposit.sale_id IS NULL
+           ))`
       )
-      .bind(a.bookingId, a.shopId),
+      .bind(a.bookingId, a.shopId, a.requireCapturedDeposit ? 1 : 0),
     db
       .prepare("UPDATE bookings SET amount_pence = ?, commission_pence = ? WHERE id = ? AND shop_id = ?")
       .bind(a.totalPence, a.commissionPence, a.bookingId, a.shopId),
@@ -194,4 +220,19 @@ export function completeBookingStatements(
       )
       .bind(a.bookingId, a.shopId, a.totalPence, a.nowIso, a.nowIso),
   ];
+}
+
+/** The answer for a claim (the guarded flip) that changed nothing, read
+ *  afresh: another sale holds the booking (a double press), the booking is no
+ *  longer payable (the quote's own refusal), or it is still open and so the
+ *  deposit the quote credited changed meanwhile. */
+export async function lostClaimRefusal(
+  db: D1Database,
+  shopId: string,
+  bookingId: string
+): Promise<{ status: 400 | 404 | 409; error: string }> {
+  if (await hasLiveSale(db, shopId, bookingId)) return { status: 409, error: ALREADY_PAID_MESSAGE };
+  const again = await quoteBookingSale(db, shopId, bookingId);
+  if (!again.ok) return { status: again.status, error: again.error };
+  return { status: 409, error: DEPOSIT_CHANGED };
 }
