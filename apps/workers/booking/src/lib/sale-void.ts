@@ -6,19 +6,23 @@ import type { Env } from "../types.js";
 import { d1Rows } from "./d1-helpers.js";
 import { stockMovementStatements } from "./sales-core.js";
 
-/** The sale fields that decide whether it can still be voided. */
+/** The sale fields that decide whether it can still be voided. Every read
+ *  passed to voidRefusal selects all of them. */
 export interface VoidableSale {
   status: string;
   tender_type: string;
   refunded_pence: number;
+  /** Set when the sale took payment on a booking. */
+  booking_id: string | null;
 }
 
 /**
  * Why this sale can no longer be voided, or null when it can. A void reverses
  * the whole sale (stock, tender, ledger), so it is only for a sale whose money
  * never moved: a pending one, or a completed record-only one with nothing
- * refunded. A paid Stripe sale is refunded, never voided. The same rule is
- * the guard in voidSale's flip, so the pre-check and the write agree.
+ * refunded. A paid Stripe sale is refunded, never voided, and so is a
+ * completed sale that completed a booking. The same rule is the guard in
+ * voidSale's flip, so the pre-check and the write agree.
  */
 export function voidRefusal(sale: VoidableSale): string | null {
   if (sale.status === "voided") return "Sale already voided";
@@ -27,6 +31,10 @@ export function voidRefusal(sale: VoidableSale): string | null {
     // Money already moved: that is a refund (Stripe dashboard → the
     // charge.refunded webhook flips the sale), not a void.
     return "Paid Stripe sales must be refunded via Stripe, not voided";
+  }
+  if (sale.status === "completed" && sale.booking_id != null) {
+    // Voiding it would leave the booking completed with a voided sale.
+    return "This sale completed a booking. Refund it instead.";
   }
   if (sale.status === "pending" || sale.status === "completed") return null;
   return "This sale cannot be voided";
@@ -68,6 +76,7 @@ export async function voidSale(
       .prepare(
         `UPDATE sales SET status = CASE
            WHEN (status = 'pending' OR (status = 'completed' AND tender_type != 'stripe')) AND refunded_pence = 0
+             AND NOT (status = 'completed' AND booking_id IS NOT NULL)
            THEN 'voided' ELSE NULL END
          WHERE id = ? AND shop_id = ?`
       )
@@ -105,7 +114,7 @@ export async function voidSale(
     [read] = await db.batch(stmts);
   } catch (err) {
     const now = await db
-      .prepare("SELECT status, tender_type, refunded_pence FROM sales WHERE id = ? AND shop_id = ? LIMIT 1")
+      .prepare("SELECT status, tender_type, refunded_pence, booking_id FROM sales WHERE id = ? AND shop_id = ? LIMIT 1")
       .bind(saleId, shopId)
       .first<VoidableSale>();
     if (now && voidRefusal(now) !== null) return { claimed: false, before: now.status };

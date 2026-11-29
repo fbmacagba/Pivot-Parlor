@@ -539,7 +539,7 @@ r.get("/:shopId/sales/:saleId", async (c) => {
 
 type RefundSaleRow = {
   id: string; shop_id: string; subtotal_pence: number; discount_pence: number;
-  refunded_pence: number; tender_type: string; status: string;
+  deposit_credit_pence: number; refunded_pence: number; tender_type: string; status: string;
   stripe_payment_intent_id: string | null; business_day_id: string | null;
 };
 type RefundSaleItemRow = {
@@ -579,16 +579,12 @@ export async function priceSaleRefund(
   }
   const sale = await db
     .prepare(
-      `SELECT id, shop_id, subtotal_pence, discount_pence, refunded_pence, tender_type, status,
+      `SELECT id, shop_id, subtotal_pence, discount_pence, deposit_credit_pence, refunded_pence, tender_type, status,
               stripe_payment_intent_id, business_day_id
        FROM sales WHERE id = ? AND shop_id = ? LIMIT 1`
     )
     .bind(saleId, shopId)
-    .first<{
-      id: string; shop_id: string; subtotal_pence: number; discount_pence: number;
-      refunded_pence: number; tender_type: string; status: string;
-      stripe_payment_intent_id: string | null; business_day_id: string | null;
-    }>();
+    .first<RefundSaleRow>();
   if (!sale) return { ok: false, error: "Sale not found", status: 404 };
   if (sale.status !== "completed") {
     return { ok: false, error: "Only completed sales can be refunded (void pending sales instead)", status: 400 };
@@ -655,11 +651,23 @@ export async function priceSaleRefund(
     });
   }
 
-  let refundPence = refundServicesPence + refundRetailPence;
-  const refundable = sale.subtotal_pence - sale.discount_pence - sale.refunded_pence;
-  refundPence = Math.min(refundPence, Math.max(0, refundable));
+  // A booking sale's deposit was paid online, so it is not the till's to give
+  // back: the cap is what was taken at the till, in the same sale-value terms
+  // refunded_pence uses (tip and customer fee excluded).
+  const pricedPence = refundServicesPence + refundRetailPence;
+  const depositCreditPence = Number(sale.deposit_credit_pence);
+  const refundable = sale.subtotal_pence - sale.discount_pence - depositCreditPence - sale.refunded_pence;
+  const refundPence = Math.min(pricedPence, Math.max(0, refundable));
   if (refundPence <= 0) {
     return { ok: false, error: "Nothing left to refund on this sale", status: 400 };
+  }
+  // When the cap cuts a booking sale's refund short, the commission reversed
+  // follows the money refunded: services and retail shrink by the same ratio
+  // (integer pence, the remainder to services). Only on a booking sale: a
+  // counter sale's refund (credit 0) is priced exactly as before.
+  if (depositCreditPence > 0 && refundPence < pricedPence) {
+    refundRetailPence = Math.floor((refundRetailPence * refundPence) / pricedPence);
+    refundServicesPence = refundPence - refundRetailPence;
   }
   const commissionReversalPence =
     calculateCommissionPence(refundServicesPence, commissionRate).commission_pence +
@@ -829,14 +837,16 @@ r.post("/:shopId/sales/:saleId/refund", async (c) => {
   //
   // The guard also reads refunded_pence as it stands, not as the checks above
   // read it, so a concurrent refund of other lines can neither push the sale
-  // past its total (rolled back, 409) nor leave a record-only sale that this
-  // refund completes still 'completed' (it flips to 'refunded' here). Stripe
-  // sales flip on charge.refunded, as before.
+  // past what the till took (its total less any deposit credit: rolled back,
+  // 409) nor leave a record-only sale that this refund completes still
+  // 'completed' (it flips to 'refunded' here). A booking sale that credited a
+  // deposit never reaches that flip from the till: its deposit part stays
+  // paid. Stripe sales flip on charge.refunded, as before.
   const record: D1PreparedStatement[] = [
     db
       .prepare(
         `UPDATE sales SET status = CASE
-           WHEN status = 'completed' AND refunded_pence + ?1 <= subtotal_pence - discount_pence
+           WHEN status = 'completed' AND refunded_pence + ?1 <= subtotal_pence - discount_pence - deposit_credit_pence
            THEN CASE WHEN ?2 = 1 AND refunded_pence + ?1 >= subtotal_pence - discount_pence THEN 'refunded' ELSE 'completed' END
            ELSE NULL END,
            refunded_pence = refunded_pence + ?1
@@ -919,14 +929,20 @@ r.post("/:shopId/sales/:saleId/refund", async (c) => {
       : false;
   } catch (e) {
     const now = await db
-      .prepare("SELECT status, refunded_pence, subtotal_pence, discount_pence FROM sales WHERE id = ? AND shop_id = ? LIMIT 1")
+      .prepare(
+        "SELECT status, refunded_pence, subtotal_pence, discount_pence, deposit_credit_pence FROM sales WHERE id = ? AND shop_id = ? LIMIT 1"
+      )
       .bind(saleId, shopId)
-      .first<{ status: string; refunded_pence: number; subtotal_pence: number; discount_pence: number }>();
+      .first<{
+        status: string; refunded_pence: number; subtotal_pence: number; discount_pence: number;
+        deposit_credit_pence: number;
+      }>();
     await db.batch(releaseClaims());
     if (
       now &&
       (now.status !== "completed" ||
-        Number(now.refunded_pence) + refundPence > Number(now.subtotal_pence) - Number(now.discount_pence))
+        Number(now.refunded_pence) + refundPence >
+          Number(now.subtotal_pence) - Number(now.discount_pence) - Number(now.deposit_credit_pence))
     ) {
       return c.json({ success: false, error: "This sale changed while refunding. Reload and try again." }, 409);
     }
@@ -1060,7 +1076,7 @@ r.post("/:shopId/sales/:saleId/void", async (c) => {
 
   const sale = await db
     .prepare(
-      "SELECT id, status, tender_type, refunded_pence, stripe_checkout_session_id FROM sales WHERE id = ? AND shop_id = ? LIMIT 1"
+      "SELECT id, status, tender_type, refunded_pence, booking_id, stripe_checkout_session_id FROM sales WHERE id = ? AND shop_id = ? LIMIT 1"
     )
     .bind(saleId, shopId)
     .first<VoidableSale & { id: string; stripe_checkout_session_id: string | null }>();
@@ -1094,7 +1110,7 @@ r.post("/:shopId/sales/:saleId/void", async (c) => {
           return c.json({ success: true });
         }
         const now = await db
-          .prepare("SELECT status, tender_type, refunded_pence FROM sales WHERE id = ? AND shop_id = ? LIMIT 1")
+          .prepare("SELECT status, tender_type, refunded_pence, booking_id FROM sales WHERE id = ? AND shop_id = ? LIMIT 1")
           .bind(saleId, shopId)
           .first<VoidableSale>();
         const found = now ? voidRefusal(now) : null;

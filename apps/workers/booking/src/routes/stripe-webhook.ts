@@ -444,6 +444,13 @@ async function setSaleStatus(db: Env["DB"], saleId: string, status: string) {
     .run();
 }
 
+/**
+ * Move a booking's commission rows to `to`. With `from` (a booking payment
+ * settling), only rows in that status move. Without it (the booking's own
+ * charge refunded or disputed), only the booking-only rows move: a row that
+ * also names a sale belongs to that sale (take payment on a booking), whose
+ * status, refunds and commission a deposit event never changes.
+ */
 async function setLedgerStatus(
   db: Env["DB"],
   bookingId: string,
@@ -460,7 +467,7 @@ async function setLedgerStatus(
   } else {
     await db
       .prepare(
-        "UPDATE bw_commission_ledger SET status = ? WHERE booking_id = ?",
+        "UPDATE bw_commission_ledger SET status = ? WHERE booking_id = ? AND sale_id IS NULL",
       )
       .bind(to, bookingId)
       .run();
