@@ -39,10 +39,18 @@ import {
   stockMovementStatements,
   claimSaleStock,
   releaseSaleStock,
+  type ResolvedLine,
   type SaleLineInput,
 } from "../lib/sales-core.js";
 import { reportError } from "../services/report-error.js";
-import { quoteBookingSale } from "../lib/booking-sale.js";
+import { sendReviewRequest } from "../services/review-request.js";
+import {
+  ALREADY_PAID_MESSAGE,
+  DISCOUNT_BELOW_DEPOSIT,
+  completeBookingStatements,
+  quoteBookingSale,
+  type BookingQuote,
+} from "../lib/booking-sale.js";
 import {
   REQUEST_REQUIRED_MESSAGE,
   SELF_APPROVAL_MESSAGE,
@@ -82,6 +90,7 @@ r.post("/:shopId/sales", async (c) => {
     note?: string | null;
     success_url?: string;
     cancel_url?: string;
+    booking_id?: unknown;
   }>(c.req);
   if (!body) {
     return c.json({ success: false, error: "Invalid JSON" }, 400);
@@ -97,9 +106,26 @@ r.post("/:shopId/sales", async (c) => {
     return c.json({ success: false, error: "discount_pence and tip_pence must be non-negative integers (pence)" }, 400);
   }
 
-  let lines;
+  // Take payment on a booking: the booked service, its agreed price and the
+  // deposit credit come from the same quote the till shows, never the client.
+  let quote: BookingQuote | null = null;
+  if (body.booking_id !== undefined && body.booking_id !== null) {
+    if (typeof body.booking_id !== "string" || !body.booking_id.trim()) {
+      return c.json({ success: false, error: "booking_id must be a non-empty string" }, 400);
+    }
+    const quoted = await quoteBookingSale(db, shopId, body.booking_id.trim());
+    if (!quoted.ok) {
+      return c.json({ success: false, error: quoted.error }, quoted.status);
+    }
+    quote = quoted.quote;
+  }
+
+  let lines: ResolvedLine[];
   try {
-    lines = await resolveSaleLines(db, shopId, body.items ?? []);
+    const items = body.items ?? [];
+    // A booking's cart may hold nothing but the booked service.
+    const extras = quote && Array.isArray(items) && items.length === 0 ? [] : await resolveSaleLines(db, shopId, items);
+    lines = quote ? [quote.baseLine, ...extras] : extras;
   } catch (e) {
     if (e instanceof SaleInputError) {
       return c.json({ success: false, error: e.message }, 400);
@@ -114,11 +140,18 @@ r.post("/:shopId/sales", async (c) => {
       .first<{ id: string }>();
     if (!staff) return c.json({ success: false, error: "Staff member not found for this shop" }, 400);
   }
+  const saleStaffId = body.staff_id ?? quote?.staffId ?? null;
 
   const { servicesPence, retailPence } = sumByType(lines);
   const subtotalPence = servicesPence + retailPence;
   if (discountPence > subtotalPence) {
     return c.json({ success: false, error: "Discount cannot exceed the subtotal" }, 400);
+  }
+  // The sale is worth at least the deposit already paid, so the customer
+  // never ends up having overpaid.
+  const depositCreditPence = quote?.depositCreditPence ?? 0;
+  if (subtotalPence - discountPence < depositCreditPence) {
+    return c.json({ success: false, error: DISCOUNT_BELOW_DEPOSIT }, 400);
   }
 
   const shopRow = await db
@@ -147,9 +180,17 @@ r.post("/:shopId/sales", async (c) => {
   });
   const baseTotalPence = subtotalPence - discountPence + tipPence;
   const customerTotalPence = commissionBearer === "customer" ? baseTotalPence + commissionPence : baseTotalPence;
+  // The money taken now. The check above keeps it from going below zero.
+  const dueNowPence = customerTotalPence - depositCreditPence;
+  // A booking with nothing left to pay takes no money, so it is recorded as
+  // cash whichever tender was pressed.
+  const saleTender = quote && dueNowPence === 0 ? "cash" : tender;
+  if (quote && saleTender === "stripe") {
+    return c.json({ success: false, error: "Not available yet" }, 400);
+  }
 
   const connectId = shopRow?.stripe_connect_account_id?.trim();
-  if (tender === "stripe") {
+  if (saleTender === "stripe") {
     if (!connectId) {
       return c.json({ success: false, error: "Stripe Connect not configured" }, 400);
     }
@@ -167,22 +208,64 @@ r.post("/:shopId/sales", async (c) => {
     .first<{ id: string }>();
 
   const saleId = crypto.randomUUID();
-  const isRecordOnly = tender !== "stripe";
+  const isRecordOnly = saleTender !== "stripe";
   const consumption = await resolveConsumption(db, shopId, lines);
+  // Set once the sale batch has completed the booking with it.
+  let bookingCompleted = false as boolean;
 
-  // Audit (Plan 3, pattern T): everything from the stock claim to the response
-  // runs inside `run`, so a lost claim (400) records refused and a Stripe
-  // failure (502) records failed. The body below is the original, not
-  // re-indented. `shopId` is a resolved id: shopExists matched it above.
+  // Audit (Plan 3, pattern T): everything from the booking and stock claims to
+  // the response runs inside `run`, so a lost claim (409 or 400) records
+  // refused and a Stripe failure (502) records failed. The body below is the
+  // original, not re-indented. `shopId` is a resolved id: shopExists matched it above.
+  let response: Response;
   try {
-    return await auditFor(c).run(
+    response = await auditFor(c).run(
       { action: "pos.sale", shopId, entityType: "sale", entityId: saleId },
       async (): Promise<Response> => {
+  // A booking is claimed first, as the old appointment checkout does: the
+  // guarded flip to completed, so a double press loses here (409) before it
+  // touches stock. Any failure after the claim puts the booking back to the
+  // status the quote read. The rest of the completion rides in the sale batch.
+  const completion = quote
+    ? completeBookingStatements(db, {
+        shopId,
+        bookingId: quote.bookingId,
+        totalPence: customerTotalPence,
+        commissionPence,
+        nowIso: new Date().toISOString(),
+      })
+    : [];
+  const reopenBooking = async (): Promise<void> => {
+    if (!quote) return;
+    try {
+      await db
+        .prepare("UPDATE bookings SET status = ? WHERE id = ? AND shop_id = ? AND status = 'completed'")
+        .bind(quote.status, quote.bookingId, shopId)
+        .run();
+    } catch (e) {
+      // The booking now reads completed with no sale: someone must reopen it.
+      reportError("booking_sale.reopen", e, { shopId, bookingId: quote.bookingId, saleId });
+    }
+  };
+  if (quote) {
+    const flip = await completion[0]!.run();
+    if ((flip.meta?.changes ?? 0) !== 1) {
+      return c.json({ success: false, error: ALREADY_PAID_MESSAGE }, 409);
+    }
+  }
+
   // Oversell floor: atomically claim tracked stock before the sale persists.
   // A losing claim names the short products; the cashier fixes the count (or
   // unticks track_stock on the product) and re-rings.
-  const stockClaim = await claimSaleStock(db, shopId, lines);
+  let stockClaim: Awaited<ReturnType<typeof claimSaleStock>>;
+  try {
+    stockClaim = await claimSaleStock(db, shopId, lines);
+  } catch (e) {
+    await reopenBooking();
+    throw e;
+  }
   if (!stockClaim.ok) {
+    await reopenBooking();
     return c.json(
       { success: false, error: `Not enough stock: ${stockClaim.insufficient.join(", ")}` },
       400
@@ -190,21 +273,23 @@ r.post("/:shopId/sales", async (c) => {
   }
 
   try {
-    await db.batch(
-      buildSaleBatch(db, {
+    await db.batch([
+      ...buildSaleBatch(db, {
         saleId,
         shopId,
+        bookingId: quote?.bookingId ?? null,
         businessDayId: openDay?.id ?? null,
-        staffId: body.staff_id ?? null,
-        customerName: body.customer_name?.toString().trim() || null,
-        customerEmail: body.customer_email?.toString().trim() || null,
+        staffId: saleStaffId,
+        customerName: body.customer_name?.toString().trim() || quote?.customerName || null,
+        customerEmail: body.customer_email?.toString().trim() || quote?.customerEmail || null,
         lines,
         consumption,
         subtotalPence,
         discountPence,
         tipPence,
         totalPence: customerTotalPence,
-        tenderType: tender,
+        depositCreditPence,
+        tenderType: saleTender,
         status: isRecordOnly ? "completed" : "pending",
         note: body.note?.toString().trim() || null,
         ledger: {
@@ -218,23 +303,32 @@ r.post("/:shopId/sales", async (c) => {
           // stays 'pending' (owed) — it is collected out-of-band.
           status: "pending",
         },
-        transactions: [
-          {
-            type: "sale",
-            amountPence: customerTotalPence,
-            status: isRecordOnly ? "captured" : "pending",
-          },
-        ],
-      })
-    );
+        // The tender is the money taken now; a booking with nothing left to
+        // pay has none.
+        transactions:
+          quote && dueNowPence === 0
+            ? []
+            : [
+                {
+                  type: "sale",
+                  amountPence: dueNowPence,
+                  status: isRecordOnly ? "captured" : "pending",
+                },
+              ],
+      }),
+      ...completion.slice(1),
+    ]);
   } catch (e) {
-    // The sale never persisted (batch is atomic) — give the claimed stock back.
+    // The sale never persisted (batch is atomic) — reopen the booking and
+    // give the claimed stock back.
+    await reopenBooking();
     await releaseSaleStock(db, shopId, stockClaim.claims);
     throw e;
   }
+  bookingCompleted = quote !== null;
 
   let paymentUrl: string | null = null;
-  if (tender === "stripe") {
+  if (saleTender === "stripe") {
     try {
       const session = await createCheckoutSession({
         secret: c.env.STRIPE_SECRET_KEY,
@@ -275,12 +369,15 @@ r.post("/:shopId/sales", async (c) => {
     sale: {
       id: saleId,
       status: isRecordOnly ? "completed" : "pending",
+      booking_id: quote?.bookingId ?? null,
       subtotal_pence: subtotalPence,
       discount_pence: discountPence,
       tip_pence: tipPence,
       commission_pence: commissionBearer === "customer" ? commissionPence : 0,
       total_pence: customerTotalPence,
-      tender_type: tender,
+      deposit_credit_pence: depositCreditPence,
+      due_now_pence: dueNowPence,
+      tender_type: saleTender,
       payment_url: paymentUrl,
     },
   });
@@ -289,7 +386,12 @@ r.post("/:shopId/sales", async (c) => {
         res.status < 400
           ? {
               changes: { status: [null, isRecordOnly ? "completed" : "pending"] as [unknown, unknown] },
-              details: { tender, lines: lines.length, total_pence: customerTotalPence },
+              details: {
+                tender: saleTender,
+                lines: lines.length,
+                total_pence: customerTotalPence,
+                ...(quote ? { booking_id: quote.bookingId, deposit_credit_pence: depositCreditPence } : {}),
+              },
             }
           : {}
       )
@@ -298,6 +400,17 @@ r.post("/:shopId/sales", async (c) => {
     if (e instanceof AuditWriteError) return auditRefused(c);
     throw e;
   }
+  // Once the answer is decided: the customer's review request follows the
+  // same rule as "Mark as completed" and never holds up the till.
+  if (bookingCompleted && quote) {
+    const bookingId = quote.bookingId;
+    try {
+      c.executionCtx.waitUntil(sendReviewRequest(c.env, shopId, bookingId));
+    } catch (e) {
+      reportError("review_request", e, { shopId, bookingId });
+    }
+  }
+  return response;
 });
 
 r.get("/:shopId/sales", async (c) => {

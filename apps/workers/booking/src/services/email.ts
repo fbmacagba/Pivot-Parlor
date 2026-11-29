@@ -1,7 +1,9 @@
-// Resend email service — booking confirmation.
+// Resend email service — booking confirmation, and the review request after
+// Take payment completes a booking.
 // Moved from apps/worker/src/services/email.ts in WS-1: the booking worker
-// owns the booking lifecycle, so it sends the confirmation. Reminder, review
-// and EOD emails stay with the main worker (its queue consumer and crons).
+// owns the booking lifecycle, so it sends the confirmation. Reminder and EOD
+// emails stay with the main worker (its queue consumer and crons); its review
+// request ("Mark as completed") is the twin of the one here.
 // Template building blocks live in @repo/utils (emailTemplate.ts) so both
 // workers render identically.
 
@@ -15,6 +17,7 @@ import {
   emailHighlight,
   emailDetailRows,
   emailNote,
+  emailButton,
   googleMapsUrl,
 } from "@repo/utils";
 
@@ -145,6 +148,67 @@ export async function sendBookingConfirmation(
     data.customer_email,
     `Booking confirmed: ${data.service_name} at ${data.shop_name}`,
     confirmationHtml(data),
+    plausibleReplyTo(data.shop_email),
+  );
+}
+
+// ─── Review request ───────────────────────────────────────────────────────────
+
+export interface ReviewRequestData {
+  customer_name: string;
+  customer_email: string;
+  service_name: string;
+  shop_name: string;
+  shop_slug: string;
+  booking_id: string;
+  /** The shop's email (shops.owner_email): a customer's reply goes there. */
+  shop_email?: string | null;
+}
+
+/** customer_name comes from the public booking form, so every interpolated
+ *  value is escaped (as the API worker's waitlist email does). */
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/** The twin of reviewRequestHtml in apps/worker/src/services/email.ts (same
+ *  wording and link), with its values escaped. */
+function reviewRequestHtml(d: ReviewRequestData): string {
+  const reviewUrl = `https://pivotparlor.com/${encodeURIComponent(d.shop_slug)}?review=${encodeURIComponent(d.booking_id)}`;
+  const shopName = escapeHtml(d.shop_name);
+  return emailBaseLayout(
+    emailHeader(
+      "⭐ How was your visit?",
+      `Hi ${escapeHtml(d.customer_name)}, we hope you enjoyed your appointment.`,
+    ) +
+      emailBodySection(
+        `<p style="font-size:14px;line-height:1.6;color:#b3bac4;margin:0 0 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;">
+        You recently had <strong style="color:#ffffff;">${escapeHtml(d.service_name)}</strong> at
+        <strong style="color:#ffffff;">${shopName}</strong>. We'd love to hear how it went.
+      </p>` +
+          emailButton(reviewUrl, "Leave a review →") +
+          emailNote(
+            "Takes less than a minute. Your feedback helps the shop improve.",
+          ),
+      ),
+    shopName,
+  );
+}
+
+export async function sendReviewRequestEmail(
+  apiKey: string,
+  data: ReviewRequestData,
+): Promise<void> {
+  await sendEmail(
+    apiKey,
+    data.customer_email,
+    `How was your visit to ${data.shop_name}?`,
+    reviewRequestHtml(data),
     plausibleReplyTo(data.shop_email),
   );
 }

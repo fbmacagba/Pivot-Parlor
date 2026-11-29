@@ -338,6 +338,8 @@ export interface SaleBatchArgs {
   discountPence: number;
   tipPence: number;
   totalPence: number;
+  /** A booking's deposit already paid online, credited against totalPence (0 when none). */
+  depositCreditPence?: number;
   tenderType: "cash" | "card_external" | "stripe";
   /** 'completed' for record-only tenders and settled checkouts, 'pending' while Stripe money is outstanding. */
   status: "pending" | "completed";
@@ -382,8 +384,9 @@ export function buildSaleBatch(db: D1Database, args: SaleBatchArgs): D1PreparedS
     db
       .prepare(
         `INSERT INTO sales (id, shop_id, booking_id, business_day_id, staff_id, customer_name, customer_email,
-           subtotal_pence, discount_pence, tip_pence, total_pence, tender_type, status, note, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           subtotal_pence, discount_pence, tip_pence, total_pence, deposit_credit_pence, tender_type, status, note,
+           completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         args.saleId,
@@ -397,6 +400,7 @@ export function buildSaleBatch(db: D1Database, args: SaleBatchArgs): D1PreparedS
         args.discountPence,
         args.tipPence,
         args.totalPence,
+        args.depositCreditPence ?? 0,
         args.tenderType,
         args.status,
         args.note ?? null,

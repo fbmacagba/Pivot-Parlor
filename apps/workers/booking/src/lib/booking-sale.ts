@@ -15,6 +15,8 @@ export const LEGACY_HOLD_MESSAGE =
 
 export const DEPOSIT_NEEDS_CHECKING = "This booking's deposit record needs checking before payment can be taken.";
 
+export const DISCOUNT_BELOW_DEPOSIT = "The discount cannot take the total below the deposit already paid.";
+
 export type DepositNote = "none" | "credited" | "refunded" | "disputed";
 
 export interface BookingQuote {
@@ -153,4 +155,43 @@ export async function quoteBookingSale(db: D1Database, shopId: string, bookingId
       depositFeePaidPence,
     },
   };
+}
+
+/** Statements that complete an open booking for a sale. The first is the
+ *  guarded flip (confirmed|in_progress -> completed); callers check its
+ *  changes === 1.
+ *
+ *  The statements after it are not guarded: they must commit only once the
+ *  flip has changed the booking. The till sale runs the flip on its own as
+ *  the claim and puts the rest in the sale's batch. They write the sale's
+ *  total and commission to the booking, and stamp total_amount_pence and
+ *  completed_at in bw_booking_state, creating the row for a booking that
+ *  has none yet (as check-in does). The deposit transaction is left as it
+ *  is: it stays a booking-only row (spec "What is recorded"). */
+export function completeBookingStatements(
+  db: D1Database,
+  a: { shopId: string; bookingId: string; totalPence: number; commissionPence: number; nowIso: string }
+): D1PreparedStatement[] {
+  return [
+    db
+      .prepare(
+        `UPDATE bookings SET status = 'completed'
+         WHERE id = ? AND shop_id = ? AND status IN ('confirmed', 'in_progress')`
+      )
+      .bind(a.bookingId, a.shopId),
+    db
+      .prepare("UPDATE bookings SET amount_pence = ?, commission_pence = ? WHERE id = ? AND shop_id = ?")
+      .bind(a.totalPence, a.commissionPence, a.bookingId, a.shopId),
+    db
+      .prepare(
+        `INSERT INTO bw_booking_state (booking_id, shop_id, total_amount_pence, completed_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(booking_id) DO UPDATE SET
+           total_amount_pence = excluded.total_amount_pence,
+           completed_at = COALESCE(bw_booking_state.completed_at, excluded.completed_at),
+           updated_at = excluded.updated_at
+         WHERE bw_booking_state.shop_id = excluded.shop_id`
+      )
+      .bind(a.bookingId, a.shopId, a.totalPence, a.nowIso, a.nowIso),
+  ];
 }
