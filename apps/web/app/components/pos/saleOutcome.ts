@@ -25,8 +25,13 @@ export function saleHeading(status: string): string {
  * (voidRefusal in apps/workers/booking/src/lib/sale-void.ts): only a sale
  * whose money never moved, so a pending one or a completed record-only one.
  * A paid, disputed or refunded card payment is never voided.
+ *
+ * A COMPLETED sale that took payment on a booking is not voidable either (the
+ * server answers "This sale completed a booking. Refund it instead."). A
+ * pending booking QR sale is: that is how staff cancel a QR nobody paid.
  */
-export function canVoidSale(status: string, tender: string): boolean {
+export function canVoidSale(status: string, tender: string, bookingId?: string | null): boolean {
   if (status === "pending") return true;
+  if (bookingId) return false;
   return status === "completed" && tender !== "stripe";
 }

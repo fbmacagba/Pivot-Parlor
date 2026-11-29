@@ -1,4 +1,4 @@
-import { Form, useFetcher, useNavigation, useSubmit } from "react-router";
+import { Form, Link, useFetcher, useNavigate, useNavigation, useSubmit } from "react-router";
 import { useMemo, useRef, useState } from "react";
 import QRCode from "react-qr-code";
 import { Banknote, Check, CreditCard, Minus, Plus, QrCode, Scissors, ShoppingBag, Trash2 } from "lucide-react";
@@ -9,8 +9,10 @@ import { Input } from "~/components/ui/Input";
 import { LoadError } from "~/components/ui/LoadError";
 import { Select } from "~/components/ui/Select";
 import { StatusBadge } from "~/components/ui/StatusBadge";
-import type { PosActionData, PosProduct, PosSaleResult, PosService, PosStaff } from "~/lib/pos";
+import { withShopId } from "~/lib/pageShop";
+import type { PosActionData, PosBooking, PosProduct, PosSaleResult, PosService, PosStaff } from "~/lib/pos";
 import { usePolling } from "~/lib/usePolling";
+import { bookingTotals, bookingWhen, depositLine } from "./bookingMode";
 import { posTotals } from "./posTotals";
 import { canVoidSale, saleHeading } from "./saleOutcome";
 
@@ -38,7 +40,10 @@ type CatalogueTab = (typeof CATALOGUE_TABS)[number]["key"];
 const CART_ID = "pp-pos-cart";
 
 export function PosScreen({
+  role,
   shopId,
+  booking = null,
+  bookingError = null,
   services,
   products,
   staff,
@@ -49,7 +54,13 @@ export function PosScreen({
   developerNeedsShop,
   actionData,
 }: {
+  /** Whose till this is: where "Leave booking" and the way back to the bookings go. */
+  role: "admin" | "staff";
   shopId: string | null;
+  /** The booking being paid for (?booking=), or null on a counter sale. */
+  booking?: PosBooking | null;
+  /** Why the ?booking= quote was refused, shown above an ordinary till. */
+  bookingError?: string | null;
   services: PosService[];
   products: PosProduct[];
   staff: PosStaff[];
@@ -62,6 +73,7 @@ export function PosScreen({
   actionData: PosActionData | undefined;
 }) {
   const nav = useNavigation();
+  const navigate = useNavigate();
   const isSubmitting = nav.state === "submitting";
 
   const [cart, setCart] = useState<CartLine[]>([]);
@@ -122,7 +134,18 @@ export function PosScreen({
     [cart]
   );
   const itemCount = cart.reduce((sum, l) => sum + l.quantity, 0);
-  const totals = posTotals(subtotalPence, discount, tip);
+  const shownCount = itemCount + (booking ? 1 : 0);
+  // In booking mode the totals carry the booked service and the deposit.
+  const bookingDue = booking ? bookingTotals(booking, subtotalPence, discount, tip) : null;
+  const totals = bookingDue ?? posTotals(subtotalPence, discount, tip);
+  const toCollectPence = bookingDue ? bookingDue.dueNowPence : totals.totalPence;
+  // Nothing left to pay: the server records the sale as cash whatever is sent.
+  const nothingDue = bookingDue?.dueNowPence === 0;
+  const sentTender = nothingDue ? "cash" : tender;
+  const deposit = booking ? depositLine(booking) : null;
+  const bookingsHref = withShopId(role === "admin" ? "/admin/bookings" : "/staff/bookings", shopId);
+  const counterHref = withShopId(role === "admin" ? "/admin/pos" : "/staff/pos", shopId);
+  const bookingHref = booking && role === "staff" ? withShopId(`/staff/bookings/${booking.booking_id}`, shopId) : bookingsHref;
 
   const query = search.trim().toLowerCase();
   const matches = (...fields: Array<string | null | undefined>) =>
@@ -161,7 +184,26 @@ export function PosScreen({
         <p className="mt-0.5 text-sm text-white/60">
           Ring up services and products; take cash, your own card machine, or a Stripe QR payment.
         </p>
+        {booking && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gold/30 bg-gold/5 px-4 py-2">
+            <p className="min-w-0 break-words text-sm font-medium text-white">
+              Taking payment for: {bookingWhen(booking)}
+            </p>
+            <Link
+              to={counterHref}
+              className="tap-target inline-flex items-center text-sm text-gold underline underline-offset-4 hover:text-gold/80"
+            >
+              Leave booking
+            </Link>
+          </div>
+        )}
       </div>
+
+      {bookingError && !booking && (
+        <p role="alert" className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+          {bookingError}
+        </p>
+      )}
 
       {sale ? (
         <SaleResultPanel
@@ -175,6 +217,8 @@ export function PosScreen({
           onNewSale={() => {
             setSale(null);
             setError(null);
+            // A booking sale was started from the Bookings page: back there.
+            if (sale.booking_id) void navigate(bookingsHref);
           }}
         />
       ) : (
@@ -306,13 +350,25 @@ export function PosScreen({
               <input type="hidden" name="intent" value="sale" />
               {shopId && <input type="hidden" name="shopId" value={shopId} />}
               <input type="hidden" name="cart" value={cartPayload} />
-              <input type="hidden" name="tender" value={tender} />
+              <input type="hidden" name="tender" value={sentTender} />
+              {booking && <input type="hidden" name="booking_id" value={booking.booking_id} />}
 
               <h2 id="pp-pos-cart-title" className="text-xs font-semibold uppercase tracking-widest text-white/60">
                 Cart
               </h2>
+              {booking && (
+                <ul className="space-y-2">
+                  {/* The booked service: priced by the server, quantity 1, not removable. */}
+                  <li className="flex flex-wrap items-center gap-2 text-sm">
+                    <span className="min-w-[8rem] flex-1 break-words text-white">{booking.service_name} (booked)</span>
+                    <span className="ml-auto w-16 text-right text-gold">{formatPence(booking.base_price_pence)}</span>
+                  </li>
+                </ul>
+              )}
               {cart.length === 0 ? (
-                <p className="text-sm text-white/60">Tap a service or product to add it.</p>
+                <p className="text-sm text-white/60">
+                  {booking ? "Tap a service or product to add an extra." : "Tap a service or product to add it."}
+                </p>
               ) : (
                 <ul className="space-y-2">
                   {cart.map((l) => (
@@ -369,7 +425,12 @@ export function PosScreen({
                 <LoadError what="the staff list" />
               ) : (
                 staff.length > 0 && (
-                  <Select label="Staff member" name="staff_id" defaultValue="">
+                  <Select
+                    key={booking?.booking_id ?? "counter"}
+                    label="Staff member"
+                    name="staff_id"
+                    defaultValue={booking?.staff_id ?? ""}
+                  >
                     <option value="">Not attributed</option>
                     {staff.map((s) => (
                       <option key={s.id} value={s.id}>{s.display_name}</option>
@@ -381,6 +442,7 @@ export function PosScreen({
               <Input label="Customer email (receipt, optional)" name="customer_email" type="email" placeholder="customer@example.com" />
               <Input label="Note (optional)" name="note" type="text" maxLength={200} autoComplete="off" />
 
+              {!nothingDue && (
               <div role="group" aria-labelledby="pp-pos-payment">
                 <p id="pp-pos-payment" className="mb-1.5 text-sm font-medium text-white/80">Payment</p>
                 <div className="flex flex-wrap gap-2">
@@ -405,6 +467,7 @@ export function PosScreen({
                   })}
                 </div>
               </div>
+              )}
 
               {/* What to charge, worked out as the sales API does (posTotals) */}
               <dl className="space-y-1 border-t border-white/10 pt-3 text-sm">
@@ -415,10 +478,13 @@ export function PosScreen({
                 {totals.tipPence !== null && totals.tipPence > 0 && (
                   <Row label="Tip" value={`+${formatPence(totals.tipPence)}`} />
                 )}
+                {deposit && (
+                  <Row label={deposit.label} value={deposit.amountPence > 0 ? `-${formatPence(deposit.amountPence)}` : ""} />
+                )}
                 <div className="flex items-center justify-between border-t border-white/10 pt-2">
-                  <dt className="font-semibold text-white">Total to collect</dt>
+                  <dt className="font-semibold text-white">{booking ? "To pay now" : "Total to collect"}</dt>
                   <dd className="text-2xl font-bold text-gold">
-                    {totals.totalPence === null ? "Check the amounts above" : formatPence(totals.totalPence)}
+                    {toCollectPence === null ? "Check the amounts above" : formatPence(toCollectPence)}
                   </dd>
                 </div>
               </dl>
@@ -428,19 +494,31 @@ export function PosScreen({
               </p>
 
               {error && (
-                <p className="text-sm text-red-300" role="alert">{error}</p>
+                <div className="space-y-1">
+                  <p className="text-sm text-red-300" role="alert">{error}</p>
+                  {booking && (
+                    <Link
+                      to={bookingHref}
+                      className="tap-target inline-flex items-center text-sm text-gold underline underline-offset-4 hover:text-gold/80"
+                    >
+                      Back to the booking
+                    </Link>
+                  )}
+                </div>
               )}
 
               <Button
                 type="submit"
                 className="w-full"
-                disabled={isSubmitting || cart.length === 0 || totals.totalPence === null}
+                disabled={isSubmitting || (cart.length === 0 && !booking) || toCollectPence === null}
               >
                 {isSubmitting
                   ? "Processing…"
-                  : tender === "stripe"
-                    ? "Create payment QR"
-                    : "Complete sale"}
+                  : nothingDue
+                    ? "Complete booking"
+                    : sentTender === "stripe"
+                      ? "Create payment QR"
+                      : "Complete sale"}
               </Button>
             </Form>
           </div>
@@ -448,15 +526,16 @@ export function PosScreen({
           {/* Phones and small tablets: the cart is below the catalogue, out of
               sight. This bar stays above the tab bar (3.5rem plus its hairline
               and the safe area) and says what is in the cart as it fills. */}
-          {cart.length > 0 && (
+          {(cart.length > 0 || booking) && (
             <div className="sticky bottom-[calc(3.5rem+1px+env(safe-area-inset-bottom)+var(--pp-cookie-notice-h,0px))] z-20 -mx-4 mt-6 flex items-center justify-between gap-3 border-t border-white/10 bg-dark/95 px-4 py-2 backdrop-blur-md md:bottom-0 md:-mx-6 md:px-6 lg:hidden">
               <p role="status" className="min-w-0 text-sm text-white">
                 <span className="font-semibold">
-                  {itemCount} {itemCount === 1 ? "item" : "items"}
+                  {shownCount} {shownCount === 1 ? "item" : "items"}
                 </span>
                 <span className="text-white/70">
                   {" · "}
-                  {totals.totalPence === null ? formatPence(subtotalPence) : formatPence(totals.totalPence)}
+                  {booking ? "To pay now " : ""}
+                  {toCollectPence === null ? formatPence(bookingDue?.subtotalPence ?? subtotalPence) : formatPence(toCollectPence)}
                 </span>
               </p>
               <Button type="button" variant="outline" size="sm" onClick={viewCart} aria-controls={CART_ID}>
@@ -563,7 +642,7 @@ function SaleResultPanel({
     );
   };
 
-  const canVoidNow = canVoid && canVoidSale(status, sale.tender_type);
+  const canVoidNow = canVoid && canVoidSale(status, sale.tender_type, sale.booking_id);
   const tookMoney = sale.tender_type !== "stripe" && paid;
 
   return (
@@ -590,6 +669,15 @@ function SaleResultPanel({
           <dt className="font-semibold text-white">Total</dt>
           <dd className="text-2xl font-bold text-gold">{formatPence(sale.total_pence)}</dd>
         </div>
+        {sale.booking_id && (sale.deposit_credit_pence ?? 0) > 0 && (
+          <Row label="Deposit already paid" value={`-${formatPence(sale.deposit_credit_pence ?? 0)}`} />
+        )}
+        {sale.booking_id && sale.due_now_pence !== undefined && (
+          <div className="flex items-center justify-between">
+            <dt className="font-semibold text-white">{awaiting ? "To pay now" : "Paid now"}</dt>
+            <dd className="font-semibold text-gold">{formatPence(sale.due_now_pence)}</dd>
+          </div>
+        )}
       </dl>
 
       {awaiting && sale.payment_url && (
