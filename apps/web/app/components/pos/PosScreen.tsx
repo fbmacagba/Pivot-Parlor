@@ -522,7 +522,7 @@ export function PosScreen({
 
               {/* What to charge, worked out as the sales API does (posTotals) */}
               <dl className="space-y-1 border-t border-white/10 pt-3 text-sm">
-                <Row label="Subtotal" value={formatPence(subtotalPence)} />
+                <Row label="Subtotal" value={formatPence(bookingDue?.subtotalPence ?? subtotalPence)} />
                 {totals.discountPence !== null && totals.discountPence > 0 && (
                   <Row label="Discount" value={`-${formatPence(totals.discountPence)}`} />
                 )}
