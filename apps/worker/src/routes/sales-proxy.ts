@@ -4,7 +4,8 @@ import type { Bindings } from "../bindings.js";
 // ─── /api/shops/:shopId/sales* → booking worker (WS-3 POS) ───────────────────
 // The booking worker owns the sales spine (it holds the Stripe secrets and
 // the money paths). Auth is enforced there (JWT forwarded via headers;
-// developer or the shop's own admin/staff; void is admin-only) — this is a
+// developer or the shop's own admin/staff; void is admin-only, but for staff
+// cancelling an unpaid QR payment for a booking) — this is a
 // pure forward over the BOOKING service binding, like the connect proxy.
 
 const salesProxy = new Hono<{ Bindings: Bindings }>();
@@ -18,6 +19,9 @@ function forward(c: { env: Bindings; req: { raw: Request; url: string; param: (k
 }
 
 salesProxy.all("/", (c) => forward(c, ""));
+salesProxy.all("/booking-quote/:bookingId", (c) =>
+  forward(c, `/booking-quote/${encodeURIComponent(c.req.param("bookingId")!)}`)
+);
 salesProxy.all("/:saleId", (c) => forward(c, `/${encodeURIComponent(c.req.param("saleId")!)}`));
 salesProxy.all("/:saleId/void", (c) => forward(c, `/${encodeURIComponent(c.req.param("saleId")!)}/void`));
 salesProxy.all("/:saleId/refund", (c) => forward(c, `/${encodeURIComponent(c.req.param("saleId")!)}/refund`));

@@ -22,7 +22,7 @@ export function action(args: ActionFunctionArgs) {
 export default function StaffPos() {
   const data = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
-  return <PosScreen {...data} actionData={actionData} />;
+  return <PosScreen role="staff" {...data} actionData={actionData} />;
 }
 
 export function ErrorBoundary() {

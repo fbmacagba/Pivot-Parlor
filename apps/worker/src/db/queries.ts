@@ -1477,12 +1477,14 @@ export async function getBookingsByShop(
 
   // Deposit fields (bw_* tables are owned by the booking worker, same D1) so
   // the admin UI can tell a deposit-paid booking apart and offer refund/keep
-  // on cancellation. Alias bs/dt: st is taken by staff.
+  // on cancellation; deposit_in_sale says a booking sale counted it, so it is
+  // not offered. Alias bs/dt: st is taken by staff.
   const sql = `
     SELECT b.*, sv.name AS service_name, sv.duration_min,
            st.display_name AS staff_name,
            bs.deposit_amount_pence, bs.deposit_paid_at,
-           dt.status AS deposit_tx_status
+           dt.status AS deposit_tx_status,
+           ${depositInSaleSql("b.id", "b.shop_id")} AS deposit_in_sale
     FROM bookings b
     JOIN services sv ON sv.id = b.service_id
     JOIN staff st ON st.id = b.staff_id
@@ -1504,21 +1506,42 @@ export async function getBookingsByShop(
         deposit_amount_pence: number | null;
         deposit_paid_at: string | null;
         deposit_tx_status: string | null;
+        deposit_in_sale: number;
       }
     >();
   return results;
+}
+
+export const DEPOSIT_IN_SALE_MESSAGE =
+  "This deposit was counted in a sale. Refund the sale from the Sales page, or refund the deposit in the Stripe dashboard.";
+
+/**
+ * 1 when a till sale on the booking in column `bookingIdCol` (of the shop in
+ * `shopIdCol`) counted its deposit (take payment on a booking), else 0. The
+ * booking worker's depositCountedInSale (apps/workers/booking/src/lib/
+ * booking-sale.ts) reads the same: a sale with deposit_credit_pence > 0 whose
+ * money moved (not pending, not voided). The deposit transaction's sale_id
+ * stays NULL for such a sale, so it cannot tell. Such a deposit is never
+ * refunded through the app. The arguments are column names, never input.
+ */
+function depositInSaleSql(bookingIdCol: string, shopIdCol: string): string {
+  return `EXISTS (SELECT 1 FROM sales sa
+            WHERE sa.booking_id = ${bookingIdCol} AND sa.shop_id = ${shopIdCol}
+              AND sa.deposit_credit_pence > 0 AND sa.status IN ('completed','refunded','disputed'))`;
 }
 
 /**
  * Deposit state for a booking (bw_* rows are written by the booking worker;
  * both workers share one D1). null when the booking has no state row — the
  * common case for plain free bookings — so cancellation forks are data-driven.
+ * `deposit_in_sale` is 1 when a booking sale counted the deposit.
  */
 export function getBookingDepositState(db: D1Database, bookingId: string, shopId: string) {
   return db
     .prepare(
       `SELECT st.deposit_paid_at, st.stripe_payment_intent_id, st.deposit_amount_pence,
-              t.status AS deposit_tx_status, t.sale_id AS deposit_tx_sale_id
+              t.status AS deposit_tx_status, t.sale_id AS deposit_tx_sale_id,
+              ${depositInSaleSql("st.booking_id", "st.shop_id")} AS deposit_in_sale
        FROM bw_booking_state st
        LEFT JOIN bw_transactions t ON t.booking_id = st.booking_id AND t.type = 'deposit'
        WHERE st.booking_id = ? AND st.shop_id = ? LIMIT 1`,
@@ -1530,6 +1553,7 @@ export function getBookingDepositState(db: D1Database, bookingId: string, shopId
       deposit_amount_pence: number | null;
       deposit_tx_status: string | null;
       deposit_tx_sale_id: string | null;
+      deposit_in_sale: number;
     }>();
 }
 

@@ -199,6 +199,69 @@ describe("deposit-aware cancellation fork", () => {
     expect(body.error).toContain("not refundable");
   });
 
+  describe("a deposit a booking sale counted (take payment)", () => {
+    const COUNTED =
+      "This deposit was counted in a sale. Refund the sale from the Sales page, or refund the deposit in the Stripe dashboard.";
+
+    /** A cancelled booking whose captured deposit a completed till sale
+     *  credited. The deposit transaction's sale_id stays NULL on purpose. */
+    async function countedDeposit(shop: string, saleStatus = "completed"): Promise<string> {
+      const bookingId = await seedBooking(shop, "cancelled");
+      await seedCapturedDeposit(shop, bookingId);
+      await env.DB.prepare(
+        `INSERT INTO sales (id, shop_id, booking_id, subtotal_pence, discount_pence, tip_pence, total_pence,
+           deposit_credit_pence, tender_type, status)
+         VALUES (?, ?, ?, 2500, 0, 0, 2500, 1250, 'cash', ?)`
+      )
+        .bind(crypto.randomUUID(), shop, bookingId, saleStatus)
+        .run();
+      return bookingId;
+    }
+
+    it("refuses a deposit refund without forwarding it", async () => {
+      const shop = await seedShop("Fork Counted");
+      const admin = await tokenFor(await seedUser("admin", shop), "admin", shop);
+      const bookingId = await countedDeposit(shop);
+      const res = await dispatch("PUT", `/api/shops/${shop}/bookings/${bookingId}/status`, {
+        headers: authHeaders(admin),
+        body: { status: "cancelled", refund_deposit: true, refund_request_id: "rr-9" },
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ success: false, error: COUNTED });
+    });
+
+    it("keeps a plain cancel on the local path", async () => {
+      const shop = await seedShop("Fork Counted Plain");
+      const admin = await tokenFor(await seedUser("admin", shop), "admin", shop);
+      const bookingId = await countedDeposit(shop);
+      const res = await dispatch("PUT", `/api/shops/${shop}/bookings/${bookingId}/status`, {
+        headers: authHeaders(admin),
+        body: { status: "cancelled" },
+      });
+      // The echo stub would answer 201: the booking worker is not asked.
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ success: true });
+    });
+
+    it("lists the booking as counted, so the drawer offers no deposit refund", async () => {
+      const shop = await seedShop("Fork Counted List");
+      const admin = await tokenFor(await seedUser("admin", shop), "admin", shop);
+      const counted = await countedDeposit(shop);
+      const held = await seedBooking(shop, "cancelled");
+      await seedCapturedDeposit(shop, held);
+      // A QR payment still waiting has not counted it yet.
+      const waiting = await countedDeposit(shop, "pending");
+
+      const res = await dispatch("GET", `/api/shops/${shop}/bookings`, { headers: authHeaders(admin) });
+      expect(res.status).toBe(200);
+      const rows = ((await res.json()) as { data: Array<{ id: string; deposit_in_sale: number }> }).data;
+      const flag = (id: string) => rows.find((b) => b.id === id)?.deposit_in_sale;
+      expect(flag(counted)).toBe(1);
+      expect(flag(held)).toBe(0);
+      expect(flag(waiting)).toBe(0);
+    });
+  });
+
   it("lists bookings with the deposit fields the admin UI needs", async () => {
     const shop = await seedShop("Fork List");
     const admin = await tokenFor(await seedUser("admin", shop), "admin", shop);

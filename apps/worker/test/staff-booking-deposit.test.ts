@@ -107,4 +107,20 @@ describe("staff booking detail: the deposit", () => {
       .run();
     expect((await detail(refunded, headers)).deposit_refundable_pence).toBeNull();
   });
+
+  it("a deposit a booking sale counted offers nothing, even once the booking is cancelled", async () => {
+    const shopId = await seedShop("Staff Deposit In Sale");
+    const { staffId, headers } = await staffSession(shopId);
+    const bookingId = await seedBooking(shopId, staffId, "cancelled");
+    await seedCapturedDeposit(shopId, bookingId);
+    // Take payment leaves the deposit transaction's sale_id NULL on purpose.
+    await env.DB.prepare(
+      `INSERT INTO sales (id, shop_id, booking_id, subtotal_pence, discount_pence, tip_pence, total_pence,
+         deposit_credit_pence, tender_type, status)
+       VALUES (?, ?, ?, 2500, 0, 0, 2500, 1250, 'cash', 'completed')`,
+    )
+      .bind(crypto.randomUUID(), shopId, bookingId)
+      .run();
+    expect((await detail(bookingId, headers)).deposit_refundable_pence).toBeNull();
+  });
 });

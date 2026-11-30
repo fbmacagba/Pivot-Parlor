@@ -7,7 +7,7 @@ import {
   getBookingsByShop, getBookingById, getBookingDepositState,
   setBookingStatusStmt, cancelBookingIfOpen, cancelBookingIfNotCancelled, getBookingStatus,
   getServiceById, getShopById, getShopTimezone,
-  BOOKING_TIME_TAKEN, bookingTimeTaken, revivesBooking,
+  BOOKING_TIME_TAKEN, bookingTimeTaken, revivesBooking, DEPOSIT_IN_SALE_MESSAGE,
 } from "../db/queries.js";
 import { PLATFORM_TIME_ZONE } from "../lib/shopTime.js";
 import { authMiddleware, extractSessionJwt } from "../middleware/auth.js";
@@ -83,12 +83,15 @@ bookings.put("/:bookingId/status", async (c) => {
   // refund_deposit and flips the status itself. Already-cancelled bookings
   // route through too: that is the recovery path for deposits stranded by
   // the deposit-blind customer self-cancel. Everything else falls through to
-  // the plain local update exactly as before.
+  // the plain local update exactly as before. A deposit a booking sale
+  // counted (take payment) is credited to that sale, though its transaction
+  // names no sale: it is refunded in Stripe, never here.
   if (body.status === "cancelled" && !["completed", "no_show"].includes(booking.status)) {
     const dep = await getBookingDepositState(c.env.DB, bookingId, shopId);
+    const countedInSale = Number(dep?.deposit_in_sale ?? 0) === 1;
     const depositRelevant =
       dep?.stripe_payment_intent_id &&
-      ((dep.deposit_paid_at && dep.deposit_tx_status === "captured" && !dep.deposit_tx_sale_id) ||
+      ((dep.deposit_paid_at && dep.deposit_tx_status === "captured" && !dep.deposit_tx_sale_id && !countedInSale) ||
         (!dep.deposit_paid_at && dep.deposit_tx_status === "pending"));
     if (depositRelevant) {
       // Pattern T: the started entry commits before the forward, so a cancel
@@ -168,7 +171,10 @@ bookings.put("/:bookingId/status", async (c) => {
     // silently succeed as a plain status change — the admin asked for money
     // movement that cannot happen.
     if (body.refund_deposit === true) {
-      return c.json({ success: false, error: "Deposit already refunded or not refundable" }, 400);
+      return c.json(
+        { success: false, error: countedInSale ? DEPOSIT_IN_SALE_MESSAGE : "Deposit already refunded or not refundable" },
+        400
+      );
     }
   }
 

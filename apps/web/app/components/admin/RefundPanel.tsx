@@ -63,8 +63,13 @@ export function RefundPanel({ shopId, detail, closeHref, reviewHref, requestPend
     })
     .filter((l) => l.quantity > 0);
 
-  const refundable = detail.subtotal_pence - detail.discount_pence - detail.refunded_pence;
-  const amount = refundAmountPence(detail, lines);
+  const depositCredit = detail.deposit_credit_pence ?? 0;
+  const limits = detail.refund_limits ?? null;
+  // A booking sale refunds only what the till took, part by part; any other sale as before.
+  const refundable = limits
+    ? Math.min(limits.services_pence + limits.retail_pence, limits.total_pence)
+    : detail.subtotal_pence - detail.discount_pence - detail.refunded_pence;
+  const amount = refundAmountPence(detail, lines, limits);
   const reasonProblem = refundReasonProblem(reason);
   const fileProblem = refundEvidenceProblem(file);
   const filed = result !== null && "ok" in result;
@@ -114,6 +119,30 @@ export function RefundPanel({ shopId, detail, closeHref, reviewHref, requestPend
         <p role="alert" className="mb-4 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
           {result.error}
         </p>
+      )}
+
+      {depositCredit > 0 && (
+        <>
+          <dl className="mb-4 space-y-1 text-xs text-white/70">
+            <div className="flex justify-between gap-4">
+              <dt>
+                {detail.deposit_note === "refunded"
+                  ? "Deposit refunded"
+                  : detail.deposit_note === "disputed"
+                    ? "Deposit disputed"
+                    : "Deposit already paid"}
+              </dt>
+              <dd>-{formatPence(depositCredit)}</dd>
+            </div>
+            <div className="flex justify-between gap-4 font-semibold text-white">
+              <dt>Paid at the till</dt>
+              <dd>{formatPence(detail.total_pence - depositCredit)}</dd>
+            </div>
+          </dl>
+          <p className="mb-4 text-xs text-white/60">
+            The deposit is not refunded from here. Refunds are limited to what was paid at the till.
+          </p>
+        </>
       )}
 
       {detail.returns.length > 0 && (

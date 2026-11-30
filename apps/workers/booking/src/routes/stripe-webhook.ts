@@ -12,7 +12,10 @@
  *   payment_intent.succeeded     → tx captured; ledger pending → transferred;
  *                                  stamp bw_booking_state.completed_at for the
  *                                  balance PI; a deposit that lands on a
- *                                  cancelled booking is refunded
+ *                                  cancelled booking is refunded; a till QR
+ *                                  sale paying a booking's balance completes
+ *                                  the booking with it, or is voided and
+ *                                  refunded when the booking closed first
  *   charge.refunded              → tx + ledger → refunded
  *   charge.dispute.created       → tx + ledger → disputed; one that arrives
  *                                  before payment_intent.succeeded is placed
@@ -34,8 +37,14 @@ import {
   verifyStripeSignature,
 } from "../lib/stripe.js";
 import { voidSale } from "../lib/sale-void.js";
+import {
+  BOOKING_COMPLETABLE_SQL,
+  bookingCompletable,
+  completeBookingStatements,
+} from "../lib/booking-sale.js";
 import { runBookingSideEffects } from "../services/booking-side-effects.js";
 import { reportError } from "../services/report-error.js";
+import { sendReviewRequest } from "../services/review-request.js";
 
 const r = new Hono<{ Bindings: Env }>();
 
@@ -239,6 +248,119 @@ async function settleSale(
   return { flipped: (flip.meta?.changes ?? 0) === 1 };
 }
 
+/** A till QR sale taking a booking's balance, as stored, while still unpaid. */
+interface PendingBookingSale {
+  shop_id: string;
+  booking_id: string;
+  total_pence: number;
+  deposit_credit_pence: number;
+}
+
+async function pendingBookingSale(db: Env["DB"], saleId: string): Promise<PendingBookingSale | null> {
+  return db
+    .prepare(
+      `SELECT shop_id, booking_id, total_pence, deposit_credit_pence FROM sales
+       WHERE id = ? AND booking_id IS NOT NULL AND status = 'pending' LIMIT 1`,
+    )
+    .bind(saleId)
+    .first<PendingBookingSale>();
+}
+
+/**
+ * Settle a till QR sale that pays a booking's balance (take payment on a
+ * booking), deciding before anything is written.
+ *
+ * While the booking is still open, and the deposit the sale credited is
+ * still captured, ONE batch settles the sale and completes the booking, so
+ * the two can never disagree. Its first statement is the guard: it writes
+ * NULL into the NOT NULL sales.status (migration 035), rolling the whole
+ * batch back, unless the sale is still pending and BOOKING_COMPLETABLE_SQL
+ * holds. That makes the completion's own guarded flip, second, certain to
+ * change the booking; its changes are checked all the same.
+ *
+ * When the batch is refused, a fresh read says why. A sale that is no longer
+ * pending was settled by another delivery of this payment, or voided before
+ * the customer paid: nothing is done here (the caller's refundOwedSale
+ * refunds only a voided sale). A booking that can no longer be completed
+ * (cancelled, completed by hand or swept to no_show, or its credited deposit
+ * refunded or disputed meanwhile) means the payment landed too late: the
+ * sale goes pending -> voided with its stock put back, and the caller
+ * refunds the payment in full. The booking and its deposit are left exactly
+ * as the other action set them. Anything else is a real failure: rethrown,
+ * so the handler answers 500 and Stripe sends the event again.
+ */
+async function settleBookingSale(
+  db: Env["DB"],
+  saleId: string,
+  piId: string,
+  sale: PendingBookingSale,
+  details: Record<string, unknown>,
+): Promise<{ flipped: boolean; voided: boolean }> {
+  const requireCapturedDeposit = Number(sale.deposit_credit_pence) > 0;
+  // The sale's own commission, as the till recorded it on the ledger.
+  const ledger = await db
+    .prepare(
+      "SELECT commission_amount_pence FROM bw_commission_ledger WHERE sale_id = ? AND shop_id = ? AND commission_amount_pence >= 0 LIMIT 1",
+    )
+    .bind(saleId, sale.shop_id)
+    .first<{ commission_amount_pence: number }>();
+  const completion = completeBookingStatements(db, {
+    shopId: sale.shop_id,
+    bookingId: sale.booking_id,
+    totalPence: Number(sale.total_pence),
+    commissionPence: Number(ledger?.commission_amount_pence ?? 0),
+    nowIso: new Date().toISOString(),
+    requireCapturedDeposit,
+  });
+  try {
+    const results = await db.batch([
+      db
+        .prepare(
+          `UPDATE sales SET status = CASE
+             WHEN status = 'pending' AND EXISTS (SELECT 1 FROM bookings WHERE ${BOOKING_COMPLETABLE_SQL})
+             THEN 'completed' ELSE NULL END,
+             stripe_payment_intent_id = ?4,
+             completed_at = COALESCE(completed_at, datetime('now'))
+           WHERE id = ?5 AND shop_id = ?2`,
+        )
+        .bind(sale.booking_id, sale.shop_id, requireCapturedDeposit ? 1 : 0, piId, saleId),
+      completion[0]!,
+      // As settleSale: the sale's own money only, never a refund in flight.
+      db
+        .prepare(
+          "UPDATE bw_transactions SET status = 'captured', stripe_id = ? WHERE sale_id = ? AND shop_id = ? AND status = 'pending' AND type != 'refund'",
+        )
+        .bind(piId, saleId, sale.shop_id),
+      db
+        .prepare(
+          "UPDATE bw_commission_ledger SET status = 'transferred' WHERE sale_id = ? AND shop_id = ? AND status = 'pending' AND commission_amount_pence >= 0",
+        )
+        .bind(saleId, sale.shop_id),
+      ...completion.slice(1),
+    ]);
+    if ((results[1]?.meta?.changes ?? 0) !== 1) {
+      // Cannot happen while the guard and the flip share one condition.
+      reportError("webhook.booking_sale_flip", new Error("The guarded booking flip changed no row"), {
+        saleId,
+        bookingId: sale.booking_id,
+      });
+    }
+    details.booking_completed = true;
+    return { flipped: true, voided: false };
+  } catch (err) {
+    const now = await db
+      .prepare("SELECT status FROM sales WHERE id = ? AND shop_id = ? LIMIT 1")
+      .bind(saleId, sale.shop_id)
+      .first<{ status: string }>();
+    if (now?.status !== "pending") return { flipped: false, voided: false };
+    if (await bookingCompletable(db, sale.shop_id, sale.booking_id, requireCapturedDeposit)) throw err;
+    const voided = await voidSale(db, sale.shop_id, saleId, "Paid too late for its booking");
+    if (!voided.claimed || voided.before !== "pending") return { flipped: false, voided: false };
+    details.booking_completed = false;
+    return { flipped: false, voided: true };
+  }
+}
+
 /**
  * Refund a payment that landed on a voided till sale. Void means the sale
  * never happened (a void is refused once the money moved), so the payment is
@@ -322,6 +444,15 @@ async function setSaleStatus(db: Env["DB"], saleId: string, status: string) {
     .run();
 }
 
+/**
+ * Move a booking's booking-only commission rows to `to`. With `from` (a
+ * booking payment settling), only rows in that status move. Either way a row
+ * that also names a sale is left alone: it belongs to that sale (take payment
+ * on a booking, or the old appointment checkout), whose own settlement moves
+ * it by sale id (settleSale), and whose status, refunds and commission a
+ * deposit event never changes. A cash booking sale's row stays owed even
+ * when the booking's deposit lands after it.
+ */
 async function setLedgerStatus(
   db: Env["DB"],
   bookingId: string,
@@ -331,14 +462,14 @@ async function setLedgerStatus(
   if (from) {
     await db
       .prepare(
-        "UPDATE bw_commission_ledger SET status = ? WHERE booking_id = ? AND status = ?",
+        "UPDATE bw_commission_ledger SET status = ? WHERE booking_id = ? AND status = ? AND sale_id IS NULL",
       )
       .bind(to, bookingId, from)
       .run();
   } else {
     await db
       .prepare(
-        "UPDATE bw_commission_ledger SET status = ? WHERE booking_id = ?",
+        "UPDATE bw_commission_ledger SET status = ? WHERE booking_id = ? AND sale_id IS NULL",
       )
       .bind(to, bookingId)
       .run();
@@ -465,32 +596,62 @@ r.post("/stripe", async (c) => {
               ? String(metadata.saleId)
               : null);
           if (saleId) {
-            const settled = await settleSale(db, saleId, piId);
             // Entity and shop come from the sale row, never from metadata.
+            // Read before settling, so a failed entry still names its sale.
             const saleShop = await shopOfSale(db, saleId);
             if (saleShop) {
               audit.shopId = saleShop;
               audit.entityType = "sale";
               audit.entityId = saleId;
               audit.details.resolved = true;
+            }
+            // A till QR sale paying a booking's balance is decided against
+            // its booking (settleBookingSale). Only `type: "sale"`: the old
+            // appointment checkout's balance sale also carries a booking,
+            // which it completed when it was rung.
+            const bookingSale =
+              metadata.type === "sale" ? await pendingBookingSale(db, saleId) : null;
+            const settled = bookingSale
+              ? await settleBookingSale(db, saleId, piId, bookingSale, audit.details)
+              : { ...(await settleSale(db, saleId, piId)), voided: false };
+            if (saleShop) {
               if (settled.flipped) {
                 audit.changes = { status: ["pending", "completed"] };
+              } else if (settled.voided) {
+                audit.changes = { status: ["pending", "voided"] };
               }
             }
             // Not settled by this delivery: either already completed (a
-            // redelivery) or voided before the customer paid. Only the
-            // voided case is owed back; refundOwedSale checks which. It runs
-            // after the attribution above, so a failed refund's entry still
-            // names its sale.
+            // redelivery), voided before the customer paid, or voided just
+            // now because its booking closed first. Only the voided cases
+            // are owed back; refundOwedSale checks which. It runs after the
+            // attribution above, so a failed refund's entry still names its
+            // sale.
             if (!settled.flipped) {
               await refundOwedSale(c.env.STRIPE_SECRET_KEY, db, saleId, piId, audit.details);
             }
+            // The booking completed with this payment: its review request
+            // follows the same rule as "Mark as completed".
+            if (settled.flipped && bookingSale) {
+              const { shop_id: reviewShopId, booking_id: reviewBookingId } = bookingSale;
+              try {
+                c.executionCtx.waitUntil(sendReviewRequest(c.env, reviewShopId, reviewBookingId));
+              } catch (e) {
+                reportError("review_request", e, { shopId: reviewShopId, bookingId: reviewBookingId });
+              }
+            }
           }
+          // The booking-money steps below (deposit, ledger by booking, the
+          // old checkout's balance stamp) are not for a till sale: a booking
+          // it pays for is settled with the sale above, and left alone when
+          // the payment came too late.
           const bookingId =
-            marked.bookingId ??
-            (typeof metadata.bookingId === "string"
-              ? String(metadata.bookingId)
-              : null);
+            metadata.type === "sale"
+              ? null
+              : marked.bookingId ??
+                (typeof metadata.bookingId === "string"
+                  ? String(metadata.bookingId)
+                  : null);
           if (bookingId && audit.entityType === null) {
             const bookingShop = await shopOfBooking(db, bookingId);
             if (bookingShop) {
@@ -737,12 +898,13 @@ r.post("/stripe", async (c) => {
 
               const sale = await db
                 .prepare(
-                  "SELECT subtotal_pence, discount_pence, refunded_pence, business_day_id FROM sales WHERE id = ? LIMIT 1",
+                  "SELECT subtotal_pence, discount_pence, deposit_credit_pence, refunded_pence, business_day_id FROM sales WHERE id = ? LIMIT 1",
                 )
                 .bind(saleId)
                 .first<{
                   subtotal_pence: number;
                   discount_pence: number;
+                  deposit_credit_pence: number;
                   refunded_pence: number;
                   business_day_id: string | null;
                 }>();
@@ -758,9 +920,15 @@ r.post("/stripe", async (c) => {
                 // Sale-value portion caps at what is still un-refunded; any
                 // excess was tip/commission coming back and lives only in the
                 // tx row (refunded_pence tracks sale value, matching returns).
+                // A booking sale's deposit was paid online, not by this
+                // charge: only the till's part is refundable here, as at the
+                // till.
                 const outstanding = Math.max(
                   0,
-                  sale.subtotal_pence - sale.discount_pence - sale.refunded_pence,
+                  sale.subtotal_pence -
+                    sale.discount_pence -
+                    Number(sale.deposit_credit_pence ?? 0) -
+                    sale.refunded_pence,
                 );
                 const saleDelta = Math.min(customerDelta, outstanding);
 
@@ -876,16 +1044,11 @@ r.post("/stripe", async (c) => {
               audit.entityId = marked.bookingId;
               audit.details.resolved = true;
             }
-            // Never poison a real sale's commission record: if the booking has
-            // since been resurrected and checked out, its ledger row belongs to
-            // that sale, not to this deposit refund.
-            const hasSale = await db
-              .prepare("SELECT id FROM sales WHERE booking_id = ? LIMIT 1")
-              .bind(marked.bookingId)
-              .first<{ id: string }>();
-            if (!hasSale) {
-              await setLedgerStatus(db, marked.bookingId, null, "refunded");
-            }
+            // Only the booking-only commission rows: a row that also names a
+            // sale (a booking that was later paid at the till, or checked out)
+            // is that sale's, and a deposit refund never changes it. The same
+            // rule as a deposit dispute.
+            await setLedgerStatus(db, marked.bookingId, null, "refunded");
             // Kill the checkout deposit-credit even when the refund happened
             // out-of-band (Stripe dashboard) or the cancel endpoint crashed
             // before recording — the webhook is the durable reconciler.

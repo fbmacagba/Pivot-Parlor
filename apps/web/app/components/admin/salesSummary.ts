@@ -5,6 +5,8 @@
 
 export interface SummarySale {
   total_pence: number;
+  /** Paid earlier as a booking deposit; the till took only the rest. */
+  deposit_credit_pence?: number;
   tender_type: string;
   status: string;
   /** Present only when the sales list sends it; the summary says when it does not. */
@@ -38,10 +40,11 @@ export function summariseSales(sales: SummarySale[]): DaySummary {
   for (const sale of sales) {
     if (!TAKEN.has(sale.status)) continue;
     count += 1;
-    gross += sale.total_pence;
+    const taken = sale.total_pence - (sale.deposit_credit_pence ?? 0);
+    gross += taken;
     const row = tenders.get(sale.tender_type) ?? { tender: sale.tender_type, count: 0, gross_pence: 0 };
     row.count += 1;
-    row.gross_pence += sale.total_pence;
+    row.gross_pence += taken;
     tenders.set(sale.tender_type, row);
     if (refunds !== null) {
       refunds = typeof sale.refunded_pence === "number" ? refunds + sale.refunded_pence : null;
@@ -69,7 +72,15 @@ export interface RefundSale {
   subtotal_pence: number;
   discount_pence: number;
   refunded_pence: number;
-  items: Array<{ id: string; quantity: number; line_total_pence: number }>;
+  items: Array<{ id: string; quantity: number; line_total_pence: number; item_type?: string }>;
+}
+
+/** What each part of a booking sale can still refund at the till (the sale detail's `refund_limits`). */
+export interface RefundLimits {
+  services_pence: number;
+  retail_pence: number;
+  /** The whole room left on the sale; bounds the chosen lines' sum, as the server does. */
+  total_pence: number;
 }
 
 /**
@@ -77,15 +88,37 @@ export interface RefundSale {
  * (each line's share of the discount comes off first; the total is capped at
  * what is left to refund). A service fee the customer paid on top is returned
  * by the API as well and is not part of this figure.
+ *
+ * A booking sale comes with `limits`: the lines are priced the same way, then
+ * each part (services, products) is capped at what the till can still refund
+ * for it, then the sum is bounded to the whole room left (any excess comes off
+ * the services first), as the server does.
  */
-export function refundAmountPence(sale: RefundSale, lines: Array<{ sale_item_id: string; quantity: number }>): number {
+export function refundAmountPence(
+  sale: RefundSale,
+  lines: Array<{ sale_item_id: string; quantity: number }>,
+  limits?: RefundLimits | null
+): number {
   let total = 0;
+  let services = 0;
+  let retail = 0;
   for (const line of lines) {
     const item = sale.items.find((i) => i.id === line.sale_item_id);
     if (!item || item.quantity <= 0 || line.quantity <= 0) continue;
     const discountShare =
       sale.subtotal_pence > 0 ? Math.round((sale.discount_pence * item.line_total_pence) / sale.subtotal_pence) : 0;
-    total += Math.round(((item.line_total_pence - discountShare) * line.quantity) / item.quantity);
+    const priced = Math.round(((item.line_total_pence - discountShare) * line.quantity) / item.quantity);
+    total += priced;
+    if (item.item_type === "service") services += priced;
+    else retail += priced;
+  }
+  if (limits) {
+    const cappedServices = Math.min(services, Math.max(0, limits.services_pence));
+    const cappedRetail = Math.min(retail, Math.max(0, limits.retail_pence));
+    const excess = cappedServices + cappedRetail - Math.max(0, limits.total_pence);
+    if (excess <= 0) return cappedServices + cappedRetail;
+    const fromServices = Math.min(excess, cappedServices);
+    return cappedServices - fromServices + (cappedRetail - (excess - fromServices));
   }
   const refundable = sale.subtotal_pence - sale.discount_pence - sale.refunded_pence;
   return Math.max(0, Math.min(total, refundable));

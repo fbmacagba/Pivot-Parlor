@@ -15,6 +15,7 @@ import {
   emailNote,
   emailButton,
   googleMapsUrl,
+  reviewRequestHtml,
 } from "@repo/utils";
 
 const RESEND_API = "https://api.resend.com/emails";
@@ -321,27 +322,8 @@ export interface ReviewRequestData {
   shop_email?: string | null;
 }
 
-function reviewRequestHtml(d: ReviewRequestData): string {
-  const reviewUrl = `https://pivotparlor.com/${d.shop_slug}?review=${d.booking_id}`;
-  return emailBaseLayout(
-    emailHeader(
-      "⭐ How was your visit?",
-      `Hi ${d.customer_name}, we hope you enjoyed your appointment.`,
-    ) +
-      emailBodySection(
-        `<p style="font-size:14px;line-height:1.6;color:#b3bac4;margin:0 0 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;">
-        You recently had <strong style="color:#ffffff;">${d.service_name}</strong> at
-        <strong style="color:#ffffff;">${d.shop_name}</strong>. We'd love to hear how it went.
-      </p>` +
-          emailButton(reviewUrl, "Leave a review →") +
-          emailNote(
-            "Takes less than a minute. Your feedback helps the shop improve.",
-          ),
-      ),
-    d.shop_name,
-  );
-}
-
+// The body is @repo/utils' reviewRequestHtml, shared with the booking
+// worker's Take payment so both send the same (escaped) email.
 export async function sendReviewRequest(
   apiKey: string,
   data: ReviewRequestData,

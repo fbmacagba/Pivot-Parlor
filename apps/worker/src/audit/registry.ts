@@ -99,6 +99,7 @@ export const ROUTE_AUDIT: Record<string, AuditDeclaration> = {
   "POST /api/bookings/:bookingId/abandon": { exempt: "pure proxy to the booking worker, which records the change itself (Plan 3)" },
   "ALL /api/shops/:shopId/connect/:action": { exempt: "pure proxy to the booking worker, which records the change itself (Plan 3)" },
   "ALL /api/shops/:shopId/sales": { exempt: "pure proxy to the booking worker, which records the change itself (Plan 3)" },
+  "ALL /api/shops/:shopId/sales/booking-quote/:bookingId": { exempt: "pure proxy to the booking worker; a read-only quote that changes nothing" },
   "ALL /api/shops/:shopId/sales/:saleId": { exempt: "pure proxy to the booking worker, which records the change itself (Plan 3)" },
   "ALL /api/shops/:shopId/sales/:saleId/void": { exempt: "pure proxy to the booking worker, which records the change itself (Plan 3)" },
   "ALL /api/shops/:shopId/sales/:saleId/refund": { exempt: "pure proxy to the booking worker, which records the change itself (Plan 3)" },

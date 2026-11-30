@@ -210,6 +210,17 @@ describe("sales page", () => {
 });
 
 describe("bookings page", () => {
+  it("offers no deposit refund, and no keep-or-refund choice, for a deposit a booking sale counted", () => {
+    const held = {
+      deposit_paid_at: "2026-11-29 10:00:00",
+      deposit_tx_status: "captured",
+      deposit_amount_pence: 1250,
+      deposit_in_sale: 0,
+    } as bookingsPage.Booking;
+    expect(bookingsPage.hasCapturedDeposit(held)).toBe(true);
+    expect(bookingsPage.hasCapturedDeposit({ ...held, deposit_in_sale: 1 })).toBe(false);
+  });
+
   it("cancelling with a deposit keeps it; the form cannot ask for a refund", async () => {
     stubApi();
     await post(bookingsPage, "/admin/bookings", { bookingId: "b-1", status: "cancelled", refund_deposit: "0" });

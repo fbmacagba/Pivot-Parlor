@@ -6,6 +6,7 @@
  */
 import { data as json, redirect } from "react-router";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { apiErrorField, apiErrorStatus } from "~/lib/api";
 import { DEVELOPER_STAFF_READ_ONLY, pageShopId, withShopId } from "~/lib/pageShop";
 import { getSessionToken, requireRole } from "~/lib/auth";
 import { createApiClient } from "~/lib/api";
@@ -36,9 +37,32 @@ export interface PosStaff {
   display_name: string;
 }
 
+/** The booking the till is taking payment for (the booking worker's quote). */
+export interface PosBooking {
+  booking_id: string;
+  customer_name: string | null;
+  booking_date: string;
+  start_time: string;
+  staff_id: string | null;
+  service_id: string;
+  service_name: string;
+  base_price_pence: number;
+  deposit_credit_pence: number;
+  deposit_note: "none" | "credited" | "refunded" | "disputed";
+  /** The shop's commission terms, for the service fee a customer-bears shop
+   *  adds. The rates are sent only when the customer bears the commission. */
+  commission_bearer: string;
+  commission_rate?: number;
+  retail_commission_rate?: number;
+}
+
 export interface PosSaleResult {
   id: string;
   status: string;
+  /** Set on a booking sale. */
+  booking_id?: string | null;
+  deposit_credit_pence?: number;
+  due_now_pence?: number;
   subtotal_pence: number;
   discount_pence: number;
   tip_pence: number;
@@ -94,8 +118,36 @@ export async function posLoader({ request, context }: LoaderFunctionArgs, role: 
     ]);
   }
 
+  // ?booking=<id>: the till takes payment for that booking. The quote is the
+  // server's, so the screen and the recorded sale agree; a refusal is shown to
+  // staff as it comes and leaves an ordinary counter till.
+  let booking: PosBooking | null = null;
+  let bookingError: string | null = null;
+  // The unpaid QR sale holding the booking, when that is why the quote was
+  // refused: staff and the owner can cancel it from the blocked till.
+  let pendingSaleId: string | null = null;
+  const bookingId = new URL(request.url).searchParams.get("booking")?.trim();
+  if (bookingId && shopId) {
+    try {
+      booking = await api.get<PosBooking>(`/api/shops/${shopId}/sales/booking-quote/${encodeURIComponent(bookingId)}`);
+    } catch (e) {
+      const status = apiErrorStatus(e) ?? 0;
+      const refused = [400, 404, 409].includes(status);
+      bookingError =
+        refused && e instanceof Error && e.message
+          ? e.message
+          : "The booking could not be loaded. Check your connection and try again.";
+      if (status === 409) pendingSaleId = apiErrorField(e, "pending_sale_id") ?? null;
+    }
+  }
+
   return json({
     shopId,
+    booking,
+    bookingError,
+    pendingSaleId,
+    // Kept when the quote is refused, so the screen can still offer the way back.
+    bookingId: bookingId || null,
     services,
     // Back-bar (professional-use) products are not retail lines.
     products: products.filter((p) => p.is_professional !== 1),
@@ -103,6 +155,8 @@ export async function posLoader({ request, context }: LoaderFunctionArgs, role: 
     servicesError,
     productsError,
     staffError,
+    // Whether this person voids any sale (the owner). Staff void only an
+    // unpaid QR payment for a booking (canVoidSale, saleOutcome.ts).
     canVoid: user.role !== "staff",
     developerNeedsShop: user.role === "developer" && !shopId,
   });
@@ -153,7 +207,10 @@ export async function posAction({ request, context }: ActionFunctionArgs, role: 
   } catch {
     return json<PosActionData>({ error: "Invalid cart." }, { status: 400 });
   }
-  if (!Array.isArray(items) || items.length === 0) {
+  // A booking sale may hold nothing but the booked service, which the server
+  // adds. booking_id is sent only when there is one: an empty string is refused.
+  const bookingId = String(form.get("booking_id") ?? "").trim();
+  if (!Array.isArray(items) || (items.length === 0 && !bookingId)) {
     return json<PosActionData>({ error: "The cart is empty." }, { status: 400 });
   }
 
@@ -176,6 +233,7 @@ export async function posAction({ request, context }: ActionFunctionArgs, role: 
     customer_email: String(form.get("customer_email") ?? "").trim() || null,
     note: String(form.get("note") ?? "").trim() || null,
   };
+  if (bookingId) body.booking_id = bookingId;
   if (tender === "stripe") {
     body.success_url = `${origin}/pay/done`;
     body.cancel_url = `${origin}/pay/cancelled`;

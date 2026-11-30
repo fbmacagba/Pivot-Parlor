@@ -7,7 +7,6 @@
  * movements/levels + tender transaction + commission ledger.
  */
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
-import { calculateCommissionPence } from "@repo/utils";
 
 export interface SaleLineInput {
   type?: string;
@@ -205,29 +204,7 @@ export function sumByType(lines: ResolvedLine[]): { servicesPence: number; retai
   return { servicesPence, retailPence };
 }
 
-/**
- * Split a sale-level discount pro-rata across the service and retail portions,
- * then apply each portion's commission rate (user decision 2026-07-11: retail
- * has its own rate). Tips are never part of the base. All rounding goes
- * through calculateCommissionPence (WS-4 single rounding path).
- */
-export function computeCommission(args: {
-  servicesPence: number;
-  retailPence: number;
-  discountPence: number;
-  commissionRate: number;
-  retailCommissionRate: number;
-}): { discountedServicesPence: number; discountedRetailPence: number; commissionPence: number } {
-  const subtotal = args.servicesPence + args.retailPence;
-  const discount = Math.min(Math.max(0, args.discountPence), subtotal);
-  const discountedServicesPence =
-    subtotal > 0 ? args.servicesPence - Math.round((discount * args.servicesPence) / subtotal) : 0;
-  const discountedRetailPence = subtotal - discount - discountedServicesPence;
-  const commissionPence =
-    calculateCommissionPence(discountedServicesPence, args.commissionRate).commission_pence +
-    calculateCommissionPence(discountedRetailPence, args.retailCommissionRate).commission_pence;
-  return { discountedServicesPence, discountedRetailPence, commissionPence };
-}
+export { computeCommission } from "@repo/utils";
 
 export interface SaleStockClaim {
   product_id: string;
@@ -338,6 +315,8 @@ export interface SaleBatchArgs {
   discountPence: number;
   tipPence: number;
   totalPence: number;
+  /** A booking's deposit already paid online, credited against totalPence (0 when none). */
+  depositCreditPence?: number;
   tenderType: "cash" | "card_external" | "stripe";
   /** 'completed' for record-only tenders and settled checkouts, 'pending' while Stripe money is outstanding. */
   status: "pending" | "completed";
@@ -382,8 +361,9 @@ export function buildSaleBatch(db: D1Database, args: SaleBatchArgs): D1PreparedS
     db
       .prepare(
         `INSERT INTO sales (id, shop_id, booking_id, business_day_id, staff_id, customer_name, customer_email,
-           subtotal_pence, discount_pence, tip_pence, total_pence, tender_type, status, note, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           subtotal_pence, discount_pence, tip_pence, total_pence, deposit_credit_pence, tender_type, status, note,
+           completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         args.saleId,
@@ -397,6 +377,7 @@ export function buildSaleBatch(db: D1Database, args: SaleBatchArgs): D1PreparedS
         args.discountPence,
         args.tipPence,
         args.totalPence,
+        args.depositCreditPence ?? 0,
         args.tenderType,
         args.status,
         args.note ?? null,

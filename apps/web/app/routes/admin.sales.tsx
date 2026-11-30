@@ -19,6 +19,7 @@ import { summariseSales, tenderLabel, type DaySummary } from "~/components/admin
 import { formatDay, formatTime } from "~/lib/dateFormat";
 import { pageTitle } from "~/lib/pageTitle";
 import { RefundPanel } from "~/components/admin/RefundPanel";
+import { SaleRowAmount, refundLinkLabel } from "~/components/admin/SaleRowAmount";
 import { SALES_LIST_LIMIT, salesRefundAction, salesRefundLoader } from "~/lib/salesRefunds";
 import { revalidateAfterFailedSubmission } from "~/lib/revalidation";
 
@@ -108,14 +109,12 @@ export default function AdminSales() {
                   {/* Status, amount, refund: right-aligned, on their own line when a phone needs the room */}
                   <div className="ml-auto flex shrink-0 items-center gap-4">
                     <StatusBadge status={sale.status} />
-                    <span className="w-20 text-right text-sm font-semibold text-gold">
-                      {formatPence(sale.total_pence)}
-                    </span>
+                    <SaleRowAmount total_pence={sale.total_pence} deposit_credit_pence={sale.deposit_credit_pence} />
                     {(sale.status === "completed" || sale.status === "refunded") && (
                       <Link
                         to={`/admin/sales${baseQuery}${baseQuery ? "&" : "?"}sale=${sale.id}`}
                         className="tap-target flex items-center gap-1 rounded-lg border border-white/10 px-3 py-1.5 text-xs text-white/70 transition-colors hover:bg-white/5 hover:text-white"
-                        aria-label={`Refund the ${formatPence(sale.total_pence)} sale at ${time}`}
+                        aria-label={refundLinkLabel("Refund the", sale, time)}
                       >
                         <Undo2 className="h-3 w-3" aria-hidden /> Refund
                       </Link>

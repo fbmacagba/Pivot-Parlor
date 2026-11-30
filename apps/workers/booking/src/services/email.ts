@@ -1,7 +1,9 @@
-// Resend email service — booking confirmation.
+// Resend email service — booking confirmation, and the review request after
+// Take payment completes a booking.
 // Moved from apps/worker/src/services/email.ts in WS-1: the booking worker
-// owns the booking lifecycle, so it sends the confirmation. Reminder, review
-// and EOD emails stay with the main worker (its queue consumer and crons).
+// owns the booking lifecycle, so it sends the confirmation. Reminder and EOD
+// emails stay with the main worker (its queue consumer and crons); both
+// workers send the review request, from the one template in @repo/utils.
 // Template building blocks live in @repo/utils (emailTemplate.ts) so both
 // workers render identically.
 
@@ -16,6 +18,8 @@ import {
   emailDetailRows,
   emailNote,
   googleMapsUrl,
+  reviewRequestHtml,
+  type ReviewRequestEmailData,
 } from "@repo/utils";
 
 const RESEND_API = "https://api.resend.com/emails";
@@ -145,6 +149,29 @@ export async function sendBookingConfirmation(
     data.customer_email,
     `Booking confirmed: ${data.service_name} at ${data.shop_name}`,
     confirmationHtml(data),
+    plausibleReplyTo(data.shop_email),
+  );
+}
+
+// ─── Review request ───────────────────────────────────────────────────────────
+
+export interface ReviewRequestData extends ReviewRequestEmailData {
+  customer_email: string;
+  /** The shop's email (shops.owner_email): a customer's reply goes there. */
+  shop_email?: string | null;
+}
+
+/** The same email the API worker sends on "Mark as completed": the body is
+ *  @repo/utils' reviewRequestHtml, which escapes every value. */
+export async function sendReviewRequestEmail(
+  apiKey: string,
+  data: ReviewRequestData,
+): Promise<void> {
+  await sendEmail(
+    apiKey,
+    data.customer_email,
+    `How was your visit to ${data.shop_name}?`,
+    reviewRequestHtml(data),
     plausibleReplyTo(data.shop_email),
   );
 }

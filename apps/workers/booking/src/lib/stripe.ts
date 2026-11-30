@@ -173,7 +173,12 @@ export async function createCheckoutSession(params: {
     "line_items[0][price_data][unit_amount]": params.amountPence,
     "line_items[0][price_data][product_data][name]": params.productName,
     "payment_intent_data[transfer_data][destination]": params.destinationAccount,
-    "payment_intent_data[application_fee_amount]": params.applicationFeePence,
+    // No fee owed (a booking's balance that is only a tip, its commission
+    // already taken with the deposit) is sent as no fee at all: a destination
+    // charge without one is always valid, a zero one may be refused.
+    ...(params.applicationFeePence > 0
+      ? { "payment_intent_data[application_fee_amount]": params.applicationFeePence }
+      : {}),
     ...(params.expiresAtEpochS ? { expires_at: params.expiresAtEpochS } : {}),
   };
   for (const [k, v] of Object.entries(params.metadata)) {
