@@ -166,6 +166,93 @@ describe("PosScreen in booking mode", () => {
     await act(async () => root.unmount());
   });
 
+  describe("the blocked till while an unpaid QR payment holds the booking", () => {
+    const blocked = (over: Record<string, unknown> = {}) =>
+      render({
+        booking: null,
+        bookingId: "b-1",
+        bookingError: "A payment for this booking is already recorded or in progress.",
+        ...over,
+      });
+
+    it("offers staff and the owner to cancel the unpaid QR payment", () => {
+      for (const role of ["admin", "staff"] as const) {
+        const html = blocked({ role, canVoid: role === "admin", pendingSaleId: "sale-9" });
+        expect(html, role).toContain("A QR payment for this booking is still waiting.");
+        expect(html, role).toContain("Cancel the unpaid QR payment");
+        expect(html, role).toContain('name="intent" value="void"');
+        expect(html, role).toContain('name="saleId" value="sale-9"');
+      }
+    });
+
+    it("offers nothing to cancel when no QR payment is waiting", () => {
+      const html = blocked();
+      expect(html).not.toContain("still waiting");
+      expect(html).not.toContain("Cancel the unpaid QR payment");
+      expect(html).not.toContain('value="void"');
+    });
+  });
+
+  describe("the after-sale panel for a waiting QR payment", () => {
+    const waiting = (bookingId: string | null) => ({
+      ok: true,
+      sale: {
+        id: "sale-1",
+        status: "pending",
+        booking_id: bookingId,
+        subtotal_pence: 2500,
+        discount_pence: 0,
+        tip_pence: 0,
+        commission_pence: 0,
+        total_pence: 2500,
+        ...(bookingId ? { deposit_credit_pence: 1250, due_now_pence: 1250 } : {}),
+        tender_type: "stripe",
+        payment_url: "https://checkout.stripe.test/c/pay/cs_1",
+      },
+    });
+
+    it("lets staff void an unpaid booking QR sale, but not a counter one", () => {
+      const staff = { role: "staff", canVoid: false };
+      expect(render({ ...staff, booking, actionData: waiting("b-1") })).toContain("Void sale");
+      expect(render({ ...staff, actionData: waiting(null) })).not.toContain("Void sale");
+      // The owner voids either, as before.
+      expect(render({ actionData: waiting(null) })).toContain("Void sale");
+    });
+
+    /** Opens "Leave this payment waiting?" and returns what it says. */
+    async function leaveDialogText(over: Record<string, unknown>): Promise<string> {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+      const el = document.createElement("div");
+      document.body.appendChild(el);
+      const root = createRoot(el);
+      await act(async () => root.render(createElement(PosScreen, props(over) as never)));
+      const newSale = Array.from(el.querySelectorAll("button")).find((b) => b.textContent === "New sale");
+      await act(async () => newSale?.click());
+      const text = document.body.textContent ?? "";
+      await act(async () => root.unmount());
+      el.remove();
+      return text;
+    }
+
+    it("names what the customer has not paid: the balance on a booking, the total on a counter sale", async () => {
+      const booked = await leaveDialogText({ booking, actionData: waiting("b-1") });
+      expect(booked).toContain("Leave this payment waiting?");
+      expect(booked).toContain("The customer has not paid the £12.50 yet.");
+      const counter = await leaveDialogText({ actionData: waiting(null) });
+      expect(counter).toContain("The customer has not paid the £25.00 yet.");
+    });
+
+    it("tells staff they can void a booking QR themselves, and to ask the owner for a counter one", async () => {
+      const staff = { role: "staff", canVoid: false };
+      expect(await leaveDialogText({ ...staff, booking, actionData: waiting("b-1") })).toContain(
+        "If they are not going to pay, void the sale first.",
+      );
+      expect(await leaveDialogText({ ...staff, actionData: waiting(null) })).toContain(
+        "If they are not going to pay, ask the shop owner to void the sale.",
+      );
+    });
+  });
+
   describe("the after-sale panel for a booking sale", () => {
     const afterSale = (status: string, tender = "cash") =>
       render({

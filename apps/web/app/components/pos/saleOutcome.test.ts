@@ -49,3 +49,19 @@ describe("canVoidSale for a booking sale", () => {
     expect(canVoidSale("completed", "cash", undefined)).toBe(true);
   });
 });
+
+describe("canVoidSale for staff", () => {
+  // The server's rule (staffMayVoid in the booking worker): staff cancel only
+  // an unpaid QR payment for a booking; every other void is the owner's.
+  it("lets staff cancel an unpaid QR payment for a booking", () => {
+    expect(canVoidSale("pending", "stripe", "b-1", false)).toBe(true);
+  });
+
+  it("leaves every other void to the owner", () => {
+    expect(canVoidSale("pending", "stripe", null, false)).toBe(false);
+    expect(canVoidSale("pending", "cash", "b-1", false)).toBe(false);
+    expect(canVoidSale("completed", "stripe", "b-1", false)).toBe(false);
+    expect(canVoidSale("completed", "cash", null, false)).toBe(false);
+    expect(canVoidSale("completed", "card_external", null, false)).toBe(false);
+  });
+});

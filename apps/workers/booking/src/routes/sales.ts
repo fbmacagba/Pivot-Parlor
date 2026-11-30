@@ -3,7 +3,8 @@
  *
  * Mounted under /booking/shops (auth + requireShopAccess: developer, or the
  * shop's own admin/staff). Ringing a sale is allowed for staff (user decision
- * P5); voiding is admin/developer only.
+ * P5); voiding is admin/developer only, except that staff may cancel an
+ * unpaid QR payment for a booking (staffMayVoid).
  *
  * Tenders:
  *   cash / card_external — record-only: the shop takes the money itself; the
@@ -30,7 +31,7 @@ import {
   listRefundsForPaymentIntent,
 } from "../lib/stripe.js";
 import { expireSessionBestEffort } from "../lib/checkout-expiry.js";
-import { voidRefusal, voidSale, type VoidableSale } from "../lib/sale-void.js";
+import { staffMayVoid, voidRefusal, voidSale, type VoidableSale } from "../lib/sale-void.js";
 import { calculateCommissionPence, readJsonObject } from "@repo/utils";
 import {
   SaleInputError,
@@ -472,7 +473,14 @@ r.get("/:shopId/sales/booking-quote/:bookingId", async (c) => {
   const bookingId = c.req.param("bookingId");
   const result = await quoteBookingSale(c.env.DB, shopId, bookingId);
   if (!result.ok) {
-    return c.json({ success: false, error: result.error }, result.status);
+    return c.json(
+      {
+        success: false,
+        error: result.error,
+        ...(result.pendingSaleId ? { pending_sale_id: result.pendingSaleId } : {}),
+      },
+      result.status
+    );
   }
   const q = result.quote;
   return c.json({
@@ -1244,9 +1252,7 @@ r.post("/:shopId/sales/:saleId/void", async (c) => {
   const saleId = c.req.param("saleId");
   const db = c.env.DB;
   const user = getUser(c);
-  if (user.role !== "admin" && user.role !== "developer") {
-    return c.json({ success: false, error: "Admin role required" }, 403);
-  }
+  const owner = user.role === "admin" || user.role === "developer";
 
   const sale = await db
     .prepare(
@@ -1254,6 +1260,13 @@ r.post("/:shopId/sales/:saleId/void", async (c) => {
     )
     .bind(saleId, shopId)
     .first<VoidableSale & { id: string; stripe_checkout_session_id: string | null }>();
+  // Staff may cancel only an unpaid QR payment for a booking (staffMayVoid);
+  // anything else, a sale that does not exist included, stays admin-only.
+  // The flip below re-checks pending in its own batch, so a payment that
+  // settles meanwhile is not voided.
+  if (!owner && !(sale && staffMayVoid(sale))) {
+    return c.json({ success: false, error: "Admin role required" }, 403);
+  }
   if (!sale) {
     return c.json({ success: false, error: "Sale not found" }, 404);
   }

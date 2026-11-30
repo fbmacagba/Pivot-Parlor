@@ -22,6 +22,16 @@ export function apiErrorStatus(error: unknown): number | undefined {
   return typeof status === "number" ? status : undefined;
 }
 
+/** A text field of the body of an API refusal thrown by createApiClient
+ *  (beside `error`), or undefined when it has none. */
+export function apiErrorField(error: unknown, field: string): string | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const body = (error as Error & { body?: unknown }).body;
+  if (typeof body !== "object" || body === null) return undefined;
+  const value = (body as Record<string, unknown>)[field];
+  return typeof value === "string" ? value : undefined;
+}
+
 export function createApiClient(
   baseUrl: string,
   token?: string | null,
@@ -61,10 +71,11 @@ export function createApiClient(
 
     if (!res.ok) {
       // A plain Error (website alerts group by its name) carrying the
-      // status, which apiErrorStatus reads back.
+      // status, which apiErrorStatus reads back, and the refusal's own
+      // fields, which apiErrorField reads back.
       throw Object.assign(
         new Error((json as { error?: string }).error ?? `HTTP ${res.status}`),
-        { status: res.status }
+        { status: res.status, body: json }
       );
     }
 

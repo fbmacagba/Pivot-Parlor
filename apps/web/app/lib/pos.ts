@@ -6,7 +6,7 @@
  */
 import { data as json, redirect } from "react-router";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { apiErrorStatus } from "~/lib/api";
+import { apiErrorField, apiErrorStatus } from "~/lib/api";
 import { DEVELOPER_STAFF_READ_ONLY, pageShopId, withShopId } from "~/lib/pageShop";
 import { getSessionToken, requireRole } from "~/lib/auth";
 import { createApiClient } from "~/lib/api";
@@ -122,16 +122,21 @@ export async function posLoader({ request, context }: LoaderFunctionArgs, role: 
   // staff as it comes and leaves an ordinary counter till.
   let booking: PosBooking | null = null;
   let bookingError: string | null = null;
+  // The unpaid QR sale holding the booking, when that is why the quote was
+  // refused: staff and the owner can cancel it from the blocked till.
+  let pendingSaleId: string | null = null;
   const bookingId = new URL(request.url).searchParams.get("booking")?.trim();
   if (bookingId && shopId) {
     try {
       booking = await api.get<PosBooking>(`/api/shops/${shopId}/sales/booking-quote/${encodeURIComponent(bookingId)}`);
     } catch (e) {
-      const refused = [400, 404, 409].includes(apiErrorStatus(e) ?? 0);
+      const status = apiErrorStatus(e) ?? 0;
+      const refused = [400, 404, 409].includes(status);
       bookingError =
         refused && e instanceof Error && e.message
           ? e.message
           : "The booking could not be loaded. Check your connection and try again.";
+      if (status === 409) pendingSaleId = apiErrorField(e, "pending_sale_id") ?? null;
     }
   }
 
@@ -139,6 +144,7 @@ export async function posLoader({ request, context }: LoaderFunctionArgs, role: 
     shopId,
     booking,
     bookingError,
+    pendingSaleId,
     // Kept when the quote is refused, so the screen can still offer the way back.
     bookingId: bookingId || null,
     services,
@@ -148,6 +154,8 @@ export async function posLoader({ request, context }: LoaderFunctionArgs, role: 
     servicesError,
     productsError,
     staffError,
+    // Whether this person voids any sale (the owner). Staff void only an
+    // unpaid QR payment for a booking (canVoidSale, saleOutcome.ts).
     canVoid: user.role !== "staff",
     developerNeedsShop: user.role === "developer" && !shopId,
   });

@@ -74,12 +74,14 @@ async function booking(s: Seed, o: Opts = {}): Promise<string> {
   return id;
 }
 
-async function sale(s: Seed, bookingId: string, status: string): Promise<void> {
+async function sale(s: Seed, bookingId: string, status: string, tender = "cash"): Promise<string> {
+  const id = crypto.randomUUID();
   await env.DB.prepare(
-    `INSERT INTO sales (id, shop_id, booking_id, tender_type, status) VALUES (?, ?, ?, 'cash', ?)`
+    `INSERT INTO sales (id, shop_id, booking_id, tender_type, status) VALUES (?, ?, ?, ?, ?)`
   )
-    .bind(crypto.randomUUID(), s.shop, bookingId, status)
+    .bind(id, s.shop, bookingId, tender, status)
     .run();
+  return id;
 }
 
 describe("quoteBookingSale", () => {
@@ -251,6 +253,38 @@ describe("GET /booking/shops/:shop/sales/booking-quote/:id", () => {
       },
     });
     expect((await dispatch("GET", path)).status).toBe(401);
+  });
+
+  it("names the sale when an unpaid QR payment holds the booking, and only then", async () => {
+    const s = await setup();
+    const staff = { Authorization: `Bearer ${await tokenFor("staff", s.shop)}` };
+    const quote = async (id: string) => {
+      const res = await dispatch("GET", `/booking/shops/${s.shop}/sales/booking-quote/${id}`, { headers: staff });
+      return { status: res.status, body: await res.json() };
+    };
+
+    const waiting = await booking(s);
+    const qr = await sale(s, waiting, "pending", "stripe");
+    expect(await quote(waiting)).toEqual({
+      status: 409,
+      body: { success: false, error: ALREADY_PAID_MESSAGE, pending_sale_id: qr },
+    });
+
+    // A paid QR sale, a pending sale of another tender and a completed cash
+    // sale hold the booking too, but there is nothing for staff to cancel.
+    for (const [status, tender] of [
+      ["completed", "stripe"],
+      ["pending", "cash"],
+      ["completed", "cash"],
+      ["disputed", "stripe"],
+    ]) {
+      const id = await booking(s);
+      await sale(s, id, status!, tender);
+      expect(await quote(id), `${status} ${tender}`).toEqual({
+        status: 409,
+        body: { success: false, error: ALREADY_PAID_MESSAGE },
+      });
+    }
   });
 
   it("carries a refusal's status and message", async () => {

@@ -44,6 +44,7 @@ export function PosScreen({
   shopId,
   booking = null,
   bookingError = null,
+  pendingSaleId = null,
   bookingId = null,
   services,
   products,
@@ -62,6 +63,8 @@ export function PosScreen({
   booking?: PosBooking | null;
   /** Why the ?booking= quote was refused, shown above an ordinary till. */
   bookingError?: string | null;
+  /** The unpaid QR sale holding the booking, when that is why the quote was refused. */
+  pendingSaleId?: string | null;
   /** The id in ?booking=, kept when the quote is refused so the way back still works. */
   bookingId?: string | null;
   services: PosService[];
@@ -220,6 +223,20 @@ export function PosScreen({
         <div className="max-w-xl space-y-3 rounded-xl border border-red-500/30 bg-red-500/10 p-4">
           <p role="alert" className="text-sm text-red-200">{bookingError}</p>
           {error && <p role="alert" className="text-sm text-red-200">{error}</p>}
+          {pendingSaleId && (
+            // Staff and the owner alike: nothing was paid, so cancelling it
+            // frees the booking. The void's answer reloads this page, and with
+            // it the till for the same booking.
+            <Form method="post" className="space-y-2">
+              <p className="text-sm text-white/80">A QR payment for this booking is still waiting.</p>
+              <input type="hidden" name="intent" value="void" />
+              <input type="hidden" name="saleId" value={pendingSaleId} />
+              {shopId && <input type="hidden" name="shopId" value={shopId} />}
+              <Button type="submit" variant="outline" size="sm" disabled={nav.state !== "idle"}>
+                {nav.state !== "idle" ? "Cancelling…" : "Cancel the unpaid QR payment"}
+              </Button>
+            </Form>
+          )}
           <div className="flex flex-wrap gap-4">
             {openBookingId && (
               <Link
@@ -637,6 +654,7 @@ function SaleResultPanel({
 }: {
   sale: PosSaleResult;
   shopId: string | null;
+  /** Whether this person voids any sale (the owner); staff void only an unpaid booking QR sale. */
   canVoid: boolean;
   /** True while the void is being sent. */
   voiding: boolean;
@@ -681,8 +699,12 @@ function SaleResultPanel({
     );
   };
 
-  const canVoidNow = canVoid && canVoidSale(status, sale.tender_type, sale.booking_id);
+  // The owner voids any voidable sale; staff only an unpaid QR payment for a booking.
+  const canVoidNow = canVoidSale(status, sale.tender_type, sale.booking_id, canVoid);
   const tookMoney = sale.tender_type !== "stripe" && paid;
+  // What the customer has not paid while the QR waits: on a booking, the
+  // balance (the deposit was paid already), else the whole total.
+  const unpaidPence = sale.booking_id && sale.due_now_pence !== undefined ? sale.due_now_pence : sale.total_pence;
 
   return (
     <div className="max-w-xl space-y-4 rounded-xl border border-white/10 bg-dark-100 p-6">
@@ -801,12 +823,12 @@ function SaleResultPanel({
         cancelLabel="Stay on this payment"
       >
         <p>
-          The customer has not paid the {formatPence(sale.total_pence)} yet. Starting a new sale does not cancel
+          The customer has not paid the {formatPence(unpaidPence)} yet. Starting a new sale does not cancel
           it: they can still pay with the QR code for about 30 minutes, but this screen will no longer show you
           when they do.
         </p>
         <p>
-          {canVoid
+          {canVoidNow
             ? "If they are not going to pay, void the sale first."
             : "If they are not going to pay, ask the shop owner to void the sale."}
         </p>

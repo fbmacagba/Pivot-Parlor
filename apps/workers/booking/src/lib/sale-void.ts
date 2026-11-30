@@ -41,6 +41,17 @@ export function voidRefusal(sale: VoidableSale): string | null {
 }
 
 /**
+ * Whether a staff member (not the owner) may void this sale: only an unpaid
+ * Stripe QR payment taking a booking's balance, so staff can cancel a QR
+ * nobody paid and take the payment another way. Every other void is the
+ * owner's. voidRefusal and voidSale's guard still apply; a payment that lands
+ * on the voided sale afterwards is refunded by the webhook.
+ */
+export function staffMayVoid(sale: VoidableSale): boolean {
+  return sale.booking_id != null && sale.tender_type === "stripe" && sale.status === "pending";
+}
+
+/**
  * Void = the sale never effectively happened: mark it (and its tender/ledger
  * rows) voided and put decremented stock back with reversing movements, all
  * in ONE batch, so the flip and the reversal commit together or not at all.

@@ -112,6 +112,27 @@ describe("posLoader in booking mode", () => {
     expect(data.bookingId).toBe("b-1");
   });
 
+  it("names the unpaid QR sale holding the booking, so the till can offer to cancel it", async () => {
+    stubApi({
+      role: "staff",
+      quote: {
+        status: 409,
+        body: { success: false, error: "A payment for this booking is already recorded or in progress.", pending_sale_id: "sale-9" },
+      },
+    });
+    const data = await load("/staff/pos?booking=b-1", "staff");
+    expect(data.booking).toBeNull();
+    expect(data.bookingError).toBe("A payment for this booking is already recorded or in progress.");
+    expect(data.pendingSaleId).toBe("sale-9");
+  });
+
+  it("names no sale for any other refusal", async () => {
+    stubApi({ quote: { status: 409, body: { success: false, error: "This booking has already been paid." } } });
+    expect((await load("/admin/pos?booking=b-1")).pendingSaleId).toBeNull();
+    stubApi();
+    expect((await load("/admin/pos?booking=b-1")).pendingSaleId).toBeNull();
+  });
+
   it("gives a plain message when the quote cannot be reached", async () => {
     stubApi({ quote: { status: 502, body: "bad gateway" } });
     const data = await load("/admin/pos?booking=b-1");

@@ -4,7 +4,8 @@ import type { Bindings } from "../bindings.js";
 // ─── /api/shops/:shopId/sales* → booking worker (WS-3 POS) ───────────────────
 // The booking worker owns the sales spine (it holds the Stripe secrets and
 // the money paths). Auth is enforced there (JWT forwarded via headers;
-// developer or the shop's own admin/staff; void is admin-only) — this is a
+// developer or the shop's own admin/staff; void is admin-only, but for staff
+// cancelling an unpaid QR payment for a booking) — this is a
 // pure forward over the BOOKING service binding, like the connect proxy.
 
 const salesProxy = new Hono<{ Bindings: Bindings }>();

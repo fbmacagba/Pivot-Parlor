@@ -424,6 +424,58 @@ describe("voiding a booking sale", () => {
   });
 });
 
+describe("staff cancelling an unpaid QR payment for a booking", () => {
+  const ADMIN_ONLY = { success: false, error: "Admin role required" };
+  const staffVoid = (t: Till, saleId: string) => post(`/booking/shops/${t.shop}/sales/${saleId}/void`, t.staffToken, {});
+
+  it("staff can void a pending booking QR sale, and Take payment then works again", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const before = await bookingSnapshot(id);
+    const sale = await ring(t, id, { tender: "stripe" });
+    expect(sale.status).toBe("pending");
+
+    const res = await staffVoid(t, sale.id);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true });
+    expect((await saleRow(sale.id))?.status).toBe("voided");
+    expect(await bookingSnapshot(id)).toEqual(before);
+
+    // Recorded as any void is, with the staff member as the actor.
+    const { results } = await env.DB.prepare(
+      "SELECT actor_type, outcome, changes_json FROM audit_log WHERE action = 'pos.void' AND phase = 'outcome' AND entity_id = ?"
+    )
+      .bind(sale.id)
+      .all<{ actor_type: string; outcome: string; changes_json: string }>();
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ actor_type: "staff", outcome: "succeeded" });
+    expect(JSON.parse(results[0]!.changes_json)).toEqual({ status: ["pending", "voided"] });
+
+    const again = await ring(t, id);
+    expect(again).toMatchObject({ status: "completed", deposit_credit_pence: 1250, due_now_pence: 1250 });
+  });
+
+  it("every other void is still the owner's", async () => {
+    const t = await setup();
+    // A booking QR sale whose payment landed.
+    const paidQr = await completedBookingSale(t, await booking(t), "stripe");
+    // A cash booking sale.
+    const cashBooking = await completedBookingSale(t, await booking(t), "cash");
+    // A counter QR sale still waiting, and a counter cash sale.
+    const counterQr = (await ring(t, null, { tender: "stripe", items: [{ type: "service", serviceId: t.service, quantity: 1 }] })).id;
+    const counterCash = (await ring(t, null, { items: [{ type: "service", serviceId: t.service, quantity: 1 }] })).id;
+    expect((await saleRow(counterQr))?.status).toBe("pending");
+
+    for (const [name, saleId] of Object.entries({ paidQr, cashBooking, counterQr, counterCash, missing: crypto.randomUUID() })) {
+      const before = await saleRow(saleId);
+      const res = await staffVoid(t, saleId);
+      expect(res.status, name).toBe(403);
+      expect(await res.json(), name).toEqual(ADMIN_ONLY);
+      expect(await saleRow(saleId), name).toEqual(before);
+    }
+  });
+});
+
 describe("refunding a booking sale at the till", () => {
   const SERVICE_ON_1250 = calculateCommissionPence(1250, 0.1).commission_pence;
   const PRODUCT_ON_1000 = calculateCommissionPence(1000, 0.2).commission_pence;

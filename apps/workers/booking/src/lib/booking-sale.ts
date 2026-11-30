@@ -64,7 +64,13 @@ export function commissionTermsFrom(
 
 export type BookingQuoteResult =
   | { ok: true; quote: BookingQuote }
-  | { ok: false; status: 400 | 404 | 409; error: string };
+  | {
+      ok: false;
+      status: 400 | 404 | 409;
+      error: string;
+      /** Set when the booking is held by an unpaid Stripe QR sale: that sale's id. */
+      pendingSaleId?: string;
+    };
 
 interface BookingRow {
   id: string;
@@ -93,17 +99,26 @@ const refuse = (status: 400 | 404 | 409, error: string): BookingQuoteResult => (
  *  in-batch guard below, so the two cannot drift apart. */
 const LIVE_SALE_STATUSES_SQL = "('pending','completed','refunded','disputed')";
 
+/** The sale in LIVE_SALE_STATUSES_SQL that holds the booking, or null. */
+async function liveSaleOf(
+  db: D1Database,
+  shopId: string,
+  bookingId: string
+): Promise<{ id: string; status: string; tender_type: string } | null> {
+  return db
+    .prepare(
+      `SELECT id, status, tender_type FROM sales
+       WHERE booking_id = ? AND shop_id = ? AND status IN ${LIVE_SALE_STATUSES_SQL}
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`
+    )
+    .bind(bookingId, shopId)
+    .first<{ id: string; status: string; tender_type: string }>();
+}
+
 /** One live sale per booking: a sale in LIVE_SALE_STATUSES_SQL already
  *  holds it. */
 export async function hasLiveSale(db: D1Database, shopId: string, bookingId: string): Promise<boolean> {
-  const liveSale = await db
-    .prepare(
-      `SELECT id FROM sales
-       WHERE booking_id = ? AND shop_id = ? AND status IN ${LIVE_SALE_STATUSES_SQL} LIMIT 1`
-    )
-    .bind(bookingId, shopId)
-    .first<{ id: string }>();
-  return liveSale !== null;
+  return (await liveSaleOf(db, shopId, bookingId)) !== null;
 }
 
 export const DEPOSIT_IN_SALE_MESSAGE =
@@ -190,7 +205,13 @@ export async function quoteBookingSale(db: D1Database, shopId: string, bookingId
   if (!booking) return refuse(404, NOT_FOUND_MESSAGE);
   if (booking.status !== "confirmed" && booking.status !== "in_progress") return refuse(400, NOT_OPEN_MESSAGE);
 
-  if (await hasLiveSale(db, shopId, bookingId)) return refuse(409, ALREADY_PAID_MESSAGE);
+  const live = await liveSaleOf(db, shopId, bookingId);
+  if (live) {
+    // An unpaid QR payment holds the booking: named, so the till can offer
+    // to cancel it (staffMayVoid) and take the payment another way.
+    const waiting = live.status === "pending" && live.tender_type === "stripe";
+    return { ok: false, status: 409, error: ALREADY_PAID_MESSAGE, ...(waiting ? { pendingSaleId: live.id } : {}) };
+  }
 
   const state = await db
     .prepare(
