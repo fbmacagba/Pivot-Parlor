@@ -68,6 +68,14 @@ describe("PosScreen in booking mode", () => {
     expect(html).not.toContain("Remove Skin Fade");
   });
 
+  it("counts the booked service in the Subtotal row", () => {
+    // Seen on staging: Subtotal £0.00 above "Deposit already paid" and
+    // "To pay now", because the row summed only the extras in the cart.
+    const html = render({ booking });
+    expect(html).toMatch(/Subtotal<\/dt><dd[^>]*>£25\.00</);
+    expect(html).not.toMatch(/Subtotal<\/dt><dd[^>]*>£0\.00</);
+  });
+
   it("offers one Complete booking button when the deposit covers everything", () => {
     const html = render({ booking: { ...booking, deposit_credit_pence: 2500 } });
     expect(html).toContain("Complete booking");
