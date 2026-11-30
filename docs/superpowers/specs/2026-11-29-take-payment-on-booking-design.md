@@ -1,6 +1,7 @@
 # Take payment on a booking: design
 
-Date: 2026-11-29. Status: awaiting the owner's approval.
+Date: 2026-11-29. Status: approved by the owner on 2026-11-29; built on
+branch `feat/take-payment-on-booking`.
 
 ## Why
 
@@ -145,8 +146,10 @@ One sale (`sales` row) with `booking_id` set:
 
 - `total_pence` is the whole customer total (service, extras, tip, less
   discount, plus the fee when the customer bears it), as for any sale.
-- A new column `sales.deposit_credit_pence` (integer pence, default 0, added
-  by migration 057 and reflected in `schema.sql`) holds the credit.
+- A new column `sales.deposit_credit_pence` (integer pence, default 0) holds
+  the credit. It is added by migration 057 and expected by the booking
+  worker's schema check; `schema.sql` has no `sales` table, so it is not
+  there.
 - The tender transaction (`bw_transactions`, type `sale`) is for the amount
   taken now: `total_pence - deposit_credit_pence`. When that is 0 there is no
   tender transaction, and `tender_type` is recorded as `cash`.
@@ -227,11 +230,13 @@ line totals) stay whole: the service was delivered that day. Claude's call.
   sales; for a cash or own-card booking sale it is a new refusal ("This sale
   completed a booking. Refund it instead."), so a booking is never left
   completed with a voided sale.
-- A till refund on a booking sale is capped, in the same sale-value terms
-  `refunded_pence` uses today (tip and customer fee excluded), at
-  `subtotal - discount - deposit_credit_pence - refunded_pence`. When the cap
-  cuts a line's refund short, the commission reversed is in proportion to the
-  money refunded, not the full line value. Claude's call.
+- A till refund on a booking sale gives back at most what was paid at the
+  till, in the same sale-value terms `refunded_pence` uses today (tip and
+  customer fee excluded). The deposit counts against the service part of the
+  sale first, and any remainder against its products. Services and products
+  are each refundable up to what was paid for them at the till,
+  independently and in any order. The commission handed back follows the
+  amounts refunded. Claude's call.
 
 ### After completion: the deposit charge is refunded or disputed
 
@@ -246,12 +251,28 @@ for the deposit's PaymentIntent on a booking that has a booking sale:
 - the sale's detail shows "Deposit refunded" or "Deposit disputed" in place
   of "Deposit already paid".
 
-Known limit, accepted for this version: the ledger still shows commission on
-the deposit part after such a refund. Stripe returns its application fee
-itself; the ledger is not adjusted. Claude's call.
+Known limits, accepted for this version:
+
+- The ledger still shows commission on the deposit part after such a refund.
+  Stripe returns its application fee itself; the ledger is not adjusted.
+  Claude's call.
+- When the QR fee cap binds (the commission rate rose since the deposit, or a
+  fee-less deposit covers nearly the whole price), the commission record
+  shows the whole commission as collected, though Stripe collected less.
+- Mixing a Stripe-dashboard refund of the balance with till refunds on a sale
+  that has products can hand back slightly more commission than the pure
+  till route. A full dashboard refund of the balance marks the whole sale
+  refunded, though the deposit is kept.
+- A dispute that arrives before the QR payment leaves the booking open with a
+  disputed sale, and Take payment is refused for it.
+- A partial deposit refund in the Stripe dashboard is treated as a full one.
+- A booking whose deposit record is inconsistent is refused with "This
+  booking's deposit record needs checking before payment can be taken."
 
 A refund or dispute of the balance charge (the QR payment) is the sale's own
-charge and is handled as for any Stripe till sale.
+charge and is handled as for any Stripe till sale. A Stripe-dashboard refund
+of it counts at most the till's part of the sale as refunded, as a till
+refund does.
 
 ### "Mark as completed"
 
@@ -260,13 +281,42 @@ changes the status, records no payment, and that Take payment is the way to
 record the balance. For a booking with a creditable deposit the dialog names
 the deposit amount and says the balance will not be recorded.
 
+## Decisions made while building
+
+Settled during the build and its review (2026-11-30). Claude's calls unless
+the owner says otherwise.
+
+- **A deposit counted in a sale is not refunded through the app.** Once a
+  booking sale that credited the deposit has completed (or was later refunded
+  or disputed), a refund request for the deposit, and a refund of it when the
+  booking is cancelled, are refused with "This deposit was counted in a sale.
+  Refund the sale from the Sales page, or refund the deposit in the Stripe
+  dashboard." The Bookings pages stop offering it. A QR payment still waiting
+  has not counted the deposit yet: refunding the deposit then leaves the
+  booking unable to complete, so a payment that lands later is voided and
+  refunded, as above.
+- **Staff may cancel an unpaid QR payment for a booking.** Staff can void a
+  sale only when it is a pending Stripe QR sale tied to a booking; every
+  other void stays the owner's. When Take payment is refused because such a
+  sale is waiting, the till says "A QR payment for this booking is still
+  waiting." and offers "Cancel the unpaid QR payment", which voids it and
+  opens the till for the booking again.
+- **A zero platform fee is not sent to Stripe.** When the commission still
+  uncollected is 0 (a balance that is only a tip, say), the QR payment
+  carries no application fee rather than a fee of 0.
+- **The Sales page shows the amount taken at the till**, with a "plus
+  deposit" note on a booking sale, and the refund panel's figures (what each
+  part can still refund) come from the server, not from arithmetic in the
+  page.
+
 ## Constraints
 
 - Money is integer pence; commission goes through the single rounding path
   (`computeCommission` / `calculateCommissionPence`).
-- All DDL is a migration in `apps/worker/src/db/migrations/` plus `schema.sql`
-  and the refreshed chain snapshot; the booking worker's schema assert is
-  updated to expect the new column.
+- All DDL is a migration in `apps/worker/src/db/migrations/` plus the
+  refreshed chain snapshot (and `schema.sql` where it holds the table; it has
+  no `sales` table); the booking worker's schema assert is updated to expect
+  the new column.
 - The website talks to the API worker only; the API worker forwards to the
   booking worker over the `BOOKING` binding, as the existing sales proxy does.
 - Shop-scoped queries carry `shop_id`. Prepared statements only.
