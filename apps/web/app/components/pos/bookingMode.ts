@@ -4,6 +4,7 @@
  * directly.
  */
 import { computeCommission } from "@repo/utils";
+import { bookingClock } from "~/components/staff/BookingRow";
 import type { PosBooking } from "~/lib/pos";
 import { posTotals } from "./posTotals";
 
@@ -99,7 +100,13 @@ export function bookingDayLabel(date: string): string {
   return `${part("weekday", { weekday: "short" })} ${part("day", { day: "numeric" })} ${part("month", { month: "short" })}`;
 }
 
-/** The till's header for a booking: "Sam Carter, Tue 2 Dec, 10:00". */
+/** The till's header for a booking: "Sam Carter, Tue 2 Dec, 10:00". The time
+ *  reads as the staff booking pages show it (bookingClock): an online
+ *  booking's instant on the London clock, a walk-in's "09:30" as written. */
 export function bookingWhen(booking: PosBooking): string {
-  return [booking.customer_name?.trim() || "the customer", bookingDayLabel(booking.booking_date), booking.start_time].join(", ");
+  return [
+    booking.customer_name?.trim() || "the customer",
+    bookingDayLabel(booking.booking_date),
+    bookingClock(booking.start_time),
+  ].join(", ");
 }

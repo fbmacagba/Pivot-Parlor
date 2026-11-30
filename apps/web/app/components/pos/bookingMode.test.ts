@@ -135,4 +135,15 @@ describe("bookingWhen", () => {
   it("copes with no customer name and an unreadable date", () => {
     expect(bookingWhen(booking({ customer_name: null, booking_date: "soon" }))).toBe("the customer, soon, 10:00");
   });
+
+  // Online bookings store an instant; in July London is an hour ahead of UTC.
+  it("shows an online booking's instant on the shop's clock, not as stored", () => {
+    expect(bookingWhen(booking({ booking_date: "2026-07-02", start_time: "2026-07-02T09:00:00.000Z" }))).toBe(
+      "Sam Carter, Thu 2 Jul, 10:00",
+    );
+  });
+
+  it("shows a walk-in's own clock time as written", () => {
+    expect(bookingWhen(booking({ start_time: "09:30" }))).toBe("Sam Carter, Wed 2 Dec, 09:30");
+  });
 });
