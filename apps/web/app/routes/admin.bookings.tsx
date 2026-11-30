@@ -69,6 +69,8 @@ export interface Booking {
   deposit_amount_pence: number | null;
   deposit_paid_at: string | null;
   deposit_tx_status: string | null;
+  /** 1 when a booking sale counted the deposit (Take payment): it is refunded in Stripe, not here. */
+  deposit_in_sale?: number;
 }
 
 /** Every status a booking can be filtered by. */
@@ -78,12 +80,14 @@ const TARGET_STATUSES: BookingStatus[] = ["confirmed", "completed", "cancelled",
 
 /** A captured customer deposit that has not been refunded or credited to a
  *  sale: cancelling this booking keeps it, and it goes back only through a
- *  refund request the owner approves. */
-function hasCapturedDeposit(b: Booking): boolean {
+ *  refund request the owner approves. A deposit a booking sale counted is
+ *  the sale's: nothing here offers to refund it. */
+export function hasCapturedDeposit(b: Booking): boolean {
   return (
     Boolean(b.deposit_paid_at) &&
     b.deposit_tx_status === "captured" &&
-    (b.deposit_amount_pence ?? 0) > 0
+    (b.deposit_amount_pence ?? 0) > 0 &&
+    Number(b.deposit_in_sale ?? 0) !== 1
   );
 }
 

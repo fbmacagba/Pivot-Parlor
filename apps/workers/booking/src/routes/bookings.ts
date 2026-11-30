@@ -3,6 +3,7 @@ import type { Env } from "../types.js";
 import { shopExists } from "../middleware/shop-access.js";
 import { getUser } from "../middleware/auth.js";
 import { REQUEST_REQUIRED_MESSAGE, claimRefundRequest, settleRefundRequest } from "../lib/refund-requests.js";
+import { DEPOSIT_IN_SALE_MESSAGE, depositCountedInSale } from "../lib/booking-sale.js";
 import { addMinutesToHm, shopToday } from "../lib/time.js";
 import { createPaymentIntentAutoCapture, createPaymentIntentManualCapture, capturePaymentIntent, cancelPaymentIntent, createRefund } from "../lib/stripe.js";
 import { expireSessionBestEffort } from "../lib/checkout-expiry.js";
@@ -1036,6 +1037,12 @@ r.post("/:shopId/bookings/:bookingId/cancel", async (c) => {
         },
         400
       );
+    }
+    // A booking sale counted this deposit (its transaction keeps sale_id
+    // NULL, so chargedDeposit cannot tell): it is refunded in Stripe, never
+    // here. Refused before the request is claimed, so it stays pending.
+    if (await depositCountedInSale(db, shopId, bookingId)) {
+      return c.json({ success: false, error: DEPOSIT_IN_SALE_MESSAGE }, 400);
     }
     const claimed = await claimRefundRequest(db, {
       shopId,

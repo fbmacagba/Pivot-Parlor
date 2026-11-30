@@ -16,6 +16,7 @@ import { readJsonObject } from "@repo/utils";
 import { AuditWriteError } from "@repo/audit";
 import { auditFor, auditRefused, statusOutcome } from "../audit/context.js";
 import { priceSaleRefund } from "./sales.js";
+import { DEPOSIT_IN_SALE_MESSAGE, depositCountedInSale } from "../lib/booking-sale.js";
 import {
   NOTE_MAX,
   REASON_MAX,
@@ -32,7 +33,8 @@ const STAFF_OWN_BOOKINGS_ONLY = "You can only ask for a deposit refund on your o
 /**
  * The deposit a booking still holds that could be refunded, in pence, or why
  * there is none. The same reading the deposit-cancel route takes before it
- * refunds: a captured deposit, not credited to a sale, not already refunded.
+ * refunds: a captured deposit, not credited to a sale (tied to one by the old
+ * checkout, or counted in a booking sale), not already refunded.
  */
 async function refundableDeposit(
   db: D1Database,
@@ -73,6 +75,7 @@ async function refundableDeposit(
     !depositTx.sale_id &&
     pence > 0;
   if (!charged) return { ok: false, status: 400, error: "This booking has no deposit that can be refunded" };
+  if (await depositCountedInSale(db, shopId, bookingId)) return { ok: false, status: 400, error: DEPOSIT_IN_SALE_MESSAGE };
   return { ok: true, pence, bookingStatus: booking.status };
 }
 

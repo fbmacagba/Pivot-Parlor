@@ -540,6 +540,8 @@ staffMeRouter.get("/bookings/:bookingId", async (c) => {
     Boolean(deposit?.stripe_payment_intent_id?.trim()) &&
     deposit?.deposit_tx_status === "captured" &&
     !deposit.deposit_tx_sale_id &&
+    // A booking sale counted it (take payment): refunded in Stripe, never here.
+    Number(deposit.deposit_in_sale) !== 1 &&
     pence > 0;
 
   return c.json({

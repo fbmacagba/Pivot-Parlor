@@ -106,6 +106,32 @@ export async function hasLiveSale(db: D1Database, shopId: string, bookingId: str
   return liveSale !== null;
 }
 
+export const DEPOSIT_IN_SALE_MESSAGE =
+  "This deposit was counted in a sale. Refund the sale from the Sales page, or refund the deposit in the Stripe dashboard.";
+
+/** The sale statuses in which a booking sale has counted the deposit: the
+ *  money for it moved (a live sale that is no longer pending). A pending QR
+ *  sale has not: refunding the deposit meanwhile leaves its booking not
+ *  completable, so a payment that lands later is voided and refunded. */
+const DEPOSIT_COUNTED_STATUSES_SQL = "('completed','refunded','disputed')";
+
+/** True when a sale on booking ?bookingId counted its deposit
+ *  (deposit_credit_pence > 0). Such a deposit is not refunded through the
+ *  app: the sale's own till refund is capped below it, and the deposit part
+ *  is refunded in the Stripe dashboard. The deposit transaction's sale_id
+ *  stays NULL for these sales (spec "What is recorded"), so it cannot tell. */
+export async function depositCountedInSale(db: D1Database, shopId: string, bookingId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT id FROM sales
+       WHERE booking_id = ? AND shop_id = ? AND deposit_credit_pence > 0
+         AND status IN ${DEPOSIT_COUNTED_STATUSES_SQL} LIMIT 1`
+    )
+    .bind(bookingId, shopId)
+    .first<{ id: string }>();
+  return row !== null;
+}
+
 /** The one-live-sale rule inside a sale's own batch, placed before its
  *  INSERT: it writes NULL into the NOT NULL sales.status (migration 035) of
  *  any live sale the booking already has, which rolls the whole batch back.

@@ -17,7 +17,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { calculateCommissionPence } from "@repo/utils";
 import worker from "../src/index";
 import { voidSale } from "../src/lib/sale-void";
-import { saleRefundBody, seedProduct, seedService, seedShop, seedStaff, tokenFor } from "./helpers";
+import {
+  depositRequest,
+  refundRequestRow,
+  saleRefundBody,
+  seedProduct,
+  seedService,
+  seedShop,
+  seedStaff,
+  tokenFor,
+} from "./helpers";
 
 const SECRET = "whsec_test";
 const encoder = new TextEncoder();
@@ -866,6 +875,70 @@ describe("the deposit's charge refunded or disputed after the booking sale", () 
       expect(calls, tender).toEqual([]);
       vi.restoreAllMocks();
     }
+  });
+});
+
+describe("a deposit counted in a sale is not refunded through the app", () => {
+  const COUNTED = "This deposit was counted in a sale. Refund the sale from the Sales page, or refund the deposit in the Stripe dashboard.";
+
+  /** Take payment, then the owner sets the booking to Cancelled (the API
+   *  worker's plain status change does this to a completed booking). */
+  async function paidThenCancelled(t: Till, tender: "cash" | "stripe"): Promise<string> {
+    const id = await booking(t);
+    await completedBookingSale(t, id, tender);
+    await env.DB.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").bind(id).run();
+    return id;
+  }
+
+  it("a refund request for the deposit is refused", async () => {
+    for (const tender of ["cash", "stripe"] as const) {
+      const t = await setup();
+      const id = await paidThenCancelled(t, tender);
+      const res = await post(`/booking/shops/${t.shop}/refund-requests`, t.token, {
+        kind: "deposit",
+        booking_id: id,
+        reason: "the customer asked for the deposit back",
+      });
+      expect(res.status, tender).toBe(400);
+      expect(await res.json(), tender).toEqual({ success: false, error: COUNTED });
+      const filed = await env.DB.prepare("SELECT COUNT(*) AS n FROM refund_requests WHERE booking_id = ?")
+        .bind(id)
+        .first<{ n: number }>();
+      expect(filed?.n, tender).toBe(0);
+    }
+  });
+
+  it("approving a deposit refund on the cancel route is refused and moves no money", async () => {
+    const t = await setup();
+    const id = await paidThenCancelled(t, "cash");
+    const requestId = await depositRequest(t.shop, id);
+    const before = await bookingSnapshot(id);
+    const calls = spyStripe();
+
+    const res = await post(`/booking/shops/${t.shop}/bookings/${id}/cancel`, t.token, {
+      refundDeposit: true,
+      refund_request_id: requestId,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ success: false, error: COUNTED });
+    expect(calls).toEqual([]);
+    expect(await depositTx(id)).toEqual({ sale_id: null, status: "captured" });
+    expect(await bookingSnapshot(id)).toEqual(before);
+    // The request was not claimed: it still waits for a decision.
+    expect((await refundRequestRow(requestId))?.status).toBe("pending");
+  });
+
+  it("a QR payment still waiting does not count the deposit yet", async () => {
+    const t = await setup();
+    const id = await booking(t);
+    const sale = await ring(t, id, { tender: "stripe" });
+    expect(sale.status).toBe("pending");
+    const res = await post(`/booking/shops/${t.shop}/refund-requests`, t.token, {
+      kind: "deposit",
+      booking_id: id,
+      reason: "the customer asked for the deposit back",
+    });
+    expect(res.status).toBe(201);
   });
 });
 
