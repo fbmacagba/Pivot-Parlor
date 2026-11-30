@@ -547,7 +547,9 @@ describe("refunding a booking sale at the till", () => {
       // The product went back on the shelf either way.
       expect(await stockQty(t.shop, product), label).toBe(5);
     }
-  });
+    // Two whole sale-and-refund flows in one test: past the 5 s default when
+    // every workspace's suite runs at once (the pre-push check).
+  }, 30_000);
 
   it("refunding both lines in one request gives the same totals", async () => {
     const t = await setup();
