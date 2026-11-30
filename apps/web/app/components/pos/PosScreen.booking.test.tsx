@@ -130,6 +130,14 @@ describe("PosScreen in booking mode", () => {
     expect(html).not.toContain("Total to collect");
   });
 
+  it("renders no cart or pay controls while the quote is refused", () => {
+    const html = render({ booking: null, bookingId: "b-1", bookingError: "This booking has already been paid." });
+    expect(html).not.toContain("Complete sale");
+    expect(html).not.toContain("aria-pressed");
+    expect(html).not.toContain("Total to collect");
+    expect(html).not.toContain('id="pp-pos-cart"');
+  });
+
   it("Leave booking empties the cart, discount and tip", async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const service = { id: "s-1", name: "Beard Trim", price_pence: 1500, category: "Barbering" };
@@ -150,5 +158,41 @@ describe("PosScreen in booking mode", () => {
     expect(el.textContent).toContain("Tap a service or product to add it.");
     expect(el.textContent).not.toContain("1 in cart");
     await act(async () => root.unmount());
+  });
+
+  describe("the after-sale panel for a booking sale", () => {
+    const afterSale = (status: string, tender = "cash") =>
+      render({
+        booking,
+        actionData: {
+          ok: true,
+          sale: {
+            id: "sale-1",
+            status,
+            booking_id: "b-1",
+            subtotal_pence: 2500,
+            discount_pence: 0,
+            tip_pence: 0,
+            commission_pence: 0,
+            total_pence: 2500,
+            deposit_credit_pence: 1250,
+            due_now_pence: 1250,
+            tender_type: tender,
+            payment_url: null,
+          },
+        },
+      });
+
+    it("shows Paid now only on a completed sale", () => {
+      expect(afterSale("completed")).toContain("Paid now");
+      expect(afterSale("voided")).not.toContain("Paid now");
+      expect(afterSale("refunded")).not.toContain("Paid now");
+    });
+
+    it("says To pay now while a QR payment is awaited", () => {
+      const html = afterSale("pending", "stripe");
+      expect(html).toContain("To pay now");
+      expect(html).not.toContain("Paid now");
+    });
   });
 });
