@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useFetcher } from "react-router";
 import { Check, Play } from "lucide-react";
+import { NO_PAYMENT_NOTE } from "~/components/bookings/takePayment";
+import { TakePaymentButton } from "~/components/bookings/TakePaymentButton";
 import { Button } from "~/components/ui/Button";
 import { ConfirmDialog } from "~/components/ui/ConfirmDialog";
 import { useFetcherResult } from "~/lib/useFetcherResult";
@@ -98,7 +100,13 @@ export function BookingActions({
             {sending === "completed" ? "Completing…" : "Complete"}
           </Button>
         )}
+        {show === "all" && (
+          <TakePaymentButton bookingId={booking.id} status={booking.status} area="staff" size={size} />
+        )}
       </div>
+      {show === "all" && actions.includes("completed") && (
+        <p className="basis-full text-xs text-white/60">{NO_PAYMENT_NOTE}</p>
+      )}
       {error && !confirming && (
         <p role="alert" className="basis-full text-sm text-red-300">
           {error}
@@ -122,6 +130,7 @@ export function BookingActions({
           This marks {booking.customer_name}&apos;s {booking.service_name} as completed. The customer is
           emailed a review request and the booking counts towards the shop&apos;s commission.
         </p>
+        <p>{NO_PAYMENT_NOTE}</p>
         <p>You cannot undo this from your screens. Ask the shop owner if it was a mistake.</p>
       </ConfirmDialog>
     </>

@@ -525,10 +525,12 @@ export function PosScreen({
                   </dd>
                 </div>
               </dl>
-              <p className="text-xs text-white/60">
-                If your shop passes the service fee to customers, it is added when the sale is made and shown on the
-                next screen.
-              </p>
+              {!booking && (
+                <p className="text-xs text-white/60">
+                  If your shop passes the service fee to customers, it is added when the sale is made and shown on the
+                  next screen.
+                </p>
+              )}
 
               {error && (
                 <div className="space-y-1">

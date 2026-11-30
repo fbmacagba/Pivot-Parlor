@@ -6,6 +6,8 @@ import { createApiClient } from "~/lib/api";
 import { formatPence } from "@repo/utils";
 import { BookingsCalendar } from "~/components/admin/BookingsCalendar";
 import { BookingStatusSelect } from "~/components/admin/BookingStatusSelect";
+import { MarkCompletedNotes } from "~/components/admin/MarkCompletedNotes";
+import { TakePaymentButton } from "~/components/bookings/TakePaymentButton";
 import {
   BOOKINGS_LIMIT,
   bookingsQuery,
@@ -320,14 +322,10 @@ function StatusSelect({
         error={error}
       >
         {step === "completed" && (
-          <>
-            <p>
-              {booking.customer_name} is emailed a request to leave a review, unless you have switched review
-              requests off in Settings. {formatPence(booking.amount_pence)} then counts as completed revenue, with
-              commission of {formatPence(booking.commission_pence)}.
-            </p>
-            <p>You can change the status again afterwards, but an email that has been sent cannot be taken back.</p>
-          </>
+          <MarkCompletedNotes
+            customerName={booking.customer_name}
+            depositPence={hasCapturedDeposit(booking) ? (booking.deposit_amount_pence ?? 0) : null}
+          />
         )}
         {step === "cancelled" && (
           <>
@@ -536,6 +534,7 @@ function BookingDrawer({
   /** A refund request for this booking's deposit is waiting for a decision. */
   pendingRefund: boolean;
 }) {
+  const { shopId } = useLoaderData<typeof loader>();
   const [confirmCancel, setConfirmCancel] = useState(false);
   // Focus trap, focus-in, Escape-to-close, scroll-lock and focus-restore.
   // Kept in-place (not a Radix portal) so the fetcher-driven StatusSelect
@@ -573,7 +572,10 @@ function BookingDrawer({
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <StatusBadge status={booking.status} />
-            <StatusSelect booking={booking} onRequestCancelWithDeposit={() => setConfirmCancel(true)} />
+            <div className="flex flex-wrap items-center gap-2">
+              <TakePaymentButton bookingId={booking.id} status={booking.status} area="admin" shopId={shopId} />
+              <StatusSelect booking={booking} onRequestCancelWithDeposit={() => setConfirmCancel(true)} />
+            </div>
           </div>
           <div className="rounded-xl border border-white/10 bg-white/5 p-4 grid grid-cols-2 gap-4">
             <div><p className="text-xs text-white/60 mb-1">Date</p><p className="text-sm font-semibold text-white">{formatDate(booking.booking_date)}</p></div>

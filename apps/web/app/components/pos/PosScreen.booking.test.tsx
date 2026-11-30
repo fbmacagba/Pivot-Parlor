@@ -84,6 +84,12 @@ describe("PosScreen in booking mode", () => {
     expect(html).toContain("Stripe QR");
   });
 
+  it("hides the service fee footnote in booking mode and keeps it on a counter sale", () => {
+    const footnote = "If your shop passes the service fee to customers";
+    expect(render({ booking })).not.toContain(footnote);
+    expect(render()).toContain(footnote);
+  });
+
   it("shows a refused quote as an alert with the way back, not a till", () => {
     const html = render({ bookingError: "This booking has already been paid.", bookingId: "b-1" });
     expect(html).toContain('role="alert"');
