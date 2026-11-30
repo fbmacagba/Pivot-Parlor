@@ -146,14 +146,20 @@ test.describe.serial("take payment on a booking", () => {
     const totals = page.locator("dl").filter({ hasText: "To pay now" });
     await expect(totals).toContainText("Deposit already paid");
     await expect(totals).toContainText("-£6.00");
-    await expect(totals.locator("div").filter({ hasText: "To pay now" }).last()).toContainText("£6.00");
+    await expect(totals).toContainText(/To pay now\s*£6\.00/);
 
     await page.getByRole("button", { name: "Cash", exact: true }).click();
     await page.getByRole("button", { name: "Complete sale" }).click();
 
     await expect(page.getByRole("heading", { name: "Sale complete" })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText("Deposit already paid")).toBeVisible();
-    await expect(page.getByText("Paid now")).toBeVisible();
+    // Each figure is read from its own row: the total is the full £12.00, what was paid now is £6.00.
+    await expect(page.locator("dl > div").filter({ has: page.getByText("Total", { exact: true }) })).toHaveText(
+      /^Total\s*£12\.00$/,
+    );
+    await expect(page.locator("dl > div").filter({ has: page.getByText("Paid now", { exact: true }) })).toHaveText(
+      /^Paid now\s*£6\.00$/,
+    );
 
     // "New sale" goes back to the Bookings page, where the booking now reads as completed.
     await page.getByRole("button", { name: "New sale" }).click();
@@ -167,7 +173,7 @@ test.describe.serial("take payment on a booking", () => {
     const sale = page.getByRole("listitem").filter({ hasText: "plus £6.00 deposit" });
     await expect(sale).toHaveCount(1);
     await expect(sale).toContainText("Cash");
-    await expect(sale).toContainText("£6.00");
+    await expect(sale).toContainText(/£6\.00\s*plus £6\.00 deposit/);
   });
 
   test("Mark as completed still works, and says no payment is recorded", async ({ page }) => {
