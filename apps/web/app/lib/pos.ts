@@ -49,10 +49,11 @@ export interface PosBooking {
   base_price_pence: number;
   deposit_credit_pence: number;
   deposit_note: "none" | "credited" | "refunded" | "disputed";
-  /** The shop's commission terms, for the service fee a customer-bears shop adds. */
+  /** The shop's commission terms, for the service fee a customer-bears shop
+   *  adds. The rates are sent only when the customer bears the commission. */
   commission_bearer: string;
-  commission_rate: number;
-  retail_commission_rate: number;
+  commission_rate?: number;
+  retail_commission_rate?: number;
 }
 
 export interface PosSaleResult {

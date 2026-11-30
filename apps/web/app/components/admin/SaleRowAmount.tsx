@@ -1,10 +1,5 @@
 import { formatPence } from "@repo/utils";
 
-/**
- * A sales-list row's amount: the money taken at the till, with a note for the
- * deposit a booking sale had already been credited. A sale without a deposit
- * shows its whole total, as before.
- */
 /** The amount a refund link names: what the row shows, i.e. the money taken at the till. */
 export function refundLinkLabel(
   prefix: string,
@@ -14,6 +9,11 @@ export function refundLinkLabel(
   return `${prefix} ${formatPence(sale.total_pence - (sale.deposit_credit_pence ?? 0))} sale at ${time}`;
 }
 
+/**
+ * A sales-list row's amount: the money taken at the till, with a note for the
+ * deposit a booking sale had already been credited. A sale without a deposit
+ * shows its whole total, as before.
+ */
 export function SaleRowAmount({ total_pence, deposit_credit_pence }: { total_pence: number; deposit_credit_pence?: number }) {
   const credit = deposit_credit_pence ?? 0;
   return (

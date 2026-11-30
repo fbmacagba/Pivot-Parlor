@@ -445,11 +445,13 @@ async function setSaleStatus(db: Env["DB"], saleId: string, status: string) {
 }
 
 /**
- * Move a booking's commission rows to `to`. With `from` (a booking payment
- * settling), only rows in that status move. Without it (the booking's own
- * charge refunded or disputed), only the booking-only rows move: a row that
- * also names a sale belongs to that sale (take payment on a booking), whose
- * status, refunds and commission a deposit event never changes.
+ * Move a booking's booking-only commission rows to `to`. With `from` (a
+ * booking payment settling), only rows in that status move. Either way a row
+ * that also names a sale is left alone: it belongs to that sale (take payment
+ * on a booking, or the old appointment checkout), whose own settlement moves
+ * it by sale id (settleSale), and whose status, refunds and commission a
+ * deposit event never changes. A cash booking sale's row stays owed even
+ * when the booking's deposit lands after it.
  */
 async function setLedgerStatus(
   db: Env["DB"],
@@ -460,7 +462,7 @@ async function setLedgerStatus(
   if (from) {
     await db
       .prepare(
-        "UPDATE bw_commission_ledger SET status = ? WHERE booking_id = ? AND status = ?",
+        "UPDATE bw_commission_ledger SET status = ? WHERE booking_id = ? AND status = ? AND sale_id IS NULL",
       )
       .bind(to, bookingId, from)
       .run();
@@ -896,12 +898,13 @@ r.post("/stripe", async (c) => {
 
               const sale = await db
                 .prepare(
-                  "SELECT subtotal_pence, discount_pence, refunded_pence, business_day_id FROM sales WHERE id = ? LIMIT 1",
+                  "SELECT subtotal_pence, discount_pence, deposit_credit_pence, refunded_pence, business_day_id FROM sales WHERE id = ? LIMIT 1",
                 )
                 .bind(saleId)
                 .first<{
                   subtotal_pence: number;
                   discount_pence: number;
+                  deposit_credit_pence: number;
                   refunded_pence: number;
                   business_day_id: string | null;
                 }>();
@@ -917,9 +920,15 @@ r.post("/stripe", async (c) => {
                 // Sale-value portion caps at what is still un-refunded; any
                 // excess was tip/commission coming back and lives only in the
                 // tx row (refunded_pence tracks sale value, matching returns).
+                // A booking sale's deposit was paid online, not by this
+                // charge: only the till's part is refundable here, as at the
+                // till.
                 const outstanding = Math.max(
                   0,
-                  sale.subtotal_pence - sale.discount_pence - sale.refunded_pence,
+                  sale.subtotal_pence -
+                    sale.discount_pence -
+                    Number(sale.deposit_credit_pence ?? 0) -
+                    sale.refunded_pence,
                 );
                 const saleDelta = Math.min(customerDelta, outstanding);
 

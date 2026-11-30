@@ -960,3 +960,144 @@ describe("a payment message delivered again", () => {
     expect(calls).toEqual([]);
   });
 });
+
+describe("a Stripe dashboard refund of a QR sale", () => {
+  /** Sale value refunded and the negative (reversal) commission rows. */
+  async function refundedOf(saleId: string) {
+    const sale = await env.DB.prepare("SELECT refunded_pence FROM sales WHERE id = ?").bind(saleId).first<{ refunded_pence: number }>();
+    const { results } = await env.DB.prepare(
+      `SELECT services_amount_pence, retail_amount_pence, commission_amount_pence FROM bw_commission_ledger
+        WHERE sale_id = ? AND commission_amount_pence < 0 ORDER BY rowid`
+    )
+      .bind(saleId)
+      .all<{ services_amount_pence: number; retail_amount_pence: number; commission_amount_pence: number }>();
+    return { refunded_pence: Number(sale?.refunded_pence), reversals: results };
+  }
+
+  /** charge.refunded as the Stripe dashboard sends it: no return row of ours. */
+  function dashboardRefund(saleId: string, charged: number, refunded: number): Promise<Response> {
+    return postEvent({
+      id: evtId(),
+      type: "charge.refunded",
+      data: {
+        object: {
+          payment_intent: piFor(saleId),
+          amount: charged,
+          amount_refunded: refunded,
+          refunds: { data: [{ id: `re_dash_${saleId.slice(0, 8)}_${refunded}` }] },
+        },
+      },
+    });
+  }
+
+  /** 2500 booked, the 1250 deposit credited and a 500 tip: the QR took 1750,
+   *  of which 1250 is sale value (the till's part of the service). */
+  async function paidBookingQr(t: Till): Promise<string> {
+    const id = await booking(t);
+    const sale = await takeQr(t, id, { tip_pence: 500 });
+    expect(sale.due_now_pence).toBe(1750);
+    expect((await paid(t, sale.id, id)).status).toBe(200);
+    return sale.id;
+  }
+
+  const REVERSAL_ON_1250 = calculateCommissionPence(1250, 0.1).commission_pence;
+
+  it("a partial refund of a booking QR sale counts no more than the till's part as refunded", async () => {
+    const t = await setup();
+    const saleId = await paidBookingQr(t);
+
+    expect((await dashboardRefund(saleId, 1750, 1500)).status).toBe(200);
+    expect(await refundedOf(saleId)).toEqual({
+      refunded_pence: 1250,
+      reversals: [{ services_amount_pence: -1250, retail_amount_pence: 0, commission_amount_pence: -REVERSAL_ON_1250 }],
+    });
+
+    // The rest of the charge back later: nothing more of it is sale value.
+    expect((await dashboardRefund(saleId, 1750, 1750)).status).toBe(200);
+    expect((await refundedOf(saleId)).refunded_pence).toBe(1250);
+    expect((await refundedOf(saleId)).reversals).toHaveLength(1);
+  });
+
+  it("a full refund of a booking QR sale in one go counts the till's part only", async () => {
+    const t = await setup();
+    const saleId = await paidBookingQr(t);
+
+    expect((await dashboardRefund(saleId, 1750, 1750)).status).toBe(200);
+    expect(await refundedOf(saleId)).toEqual({
+      refunded_pence: 1250,
+      reversals: [{ services_amount_pence: -1250, retail_amount_pence: 0, commission_amount_pence: -REVERSAL_ON_1250 }],
+    });
+  });
+
+  it("a counter QR sale still counts up to its whole sale value", async () => {
+    const t = await setup();
+    const res = await send(
+      new Request(`https://booking.test/booking/shops/${t.shop}/sales`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${t.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tender: "stripe",
+          ...STRIPE_URLS,
+          tip_pence: 500,
+          items: [{ type: "service", serviceId: t.service, quantity: 1 }],
+        }),
+      })
+    );
+    const json = (await res.json()) as SaleJson;
+    expect(res.status, json.error).toBe(200);
+    expect(json.sale.total_pence).toBe(3000);
+    const paidCounter = await postEvent({
+      id: evtId(),
+      type: "payment_intent.succeeded",
+      data: { object: { id: piFor(json.sale.id), metadata: { saleId: json.sale.id, shopId: t.shop, type: "sale" } } },
+    });
+    expect(paidCounter.status).toBe(200);
+
+    expect((await dashboardRefund(json.sale.id, 3000, 3000)).status).toBe(200);
+    expect((await refundedOf(json.sale.id)).refunded_pence).toBe(2500);
+  });
+});
+
+describe("a deposit payment that lands after a cash booking sale", () => {
+  it("leaves the sale's commission record owed, not settled", async () => {
+    const t = await setup();
+    // A confirmed booking whose deposit Checkout is still open: nothing paid
+    // yet, so Take payment credits nothing.
+    const id = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO bookings (id, shop_id, staff_id, service_id, customer_name, customer_email,
+         booking_date, start_time, end_time, status, amount_pence)
+       VALUES (?, ?, ?, ?, 'Sam Carter', 'sam@test.local', '2099-12-02', '19:00', '19:30', 'confirmed', 2500)`
+    )
+      .bind(id, t.shop, t.staff, t.service)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO bw_booking_state (booking_id, shop_id, booking_type, deposit_amount_pence, updated_at)
+       VALUES (?, ?, 'online', 1250, datetime('now'))`
+    )
+      .bind(id, t.shop)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO bw_transactions (id, booking_id, shop_id, type, amount_pence, status, stripe_id)
+       VALUES (?, ?, ?, 'deposit', 1250, 'pending', ?)`
+    )
+      .bind(crypto.randomUUID(), id, t.shop, `cs_late_${id.slice(0, 8)}`)
+      .run();
+    const res = await take(t, id, { tender: "cash" });
+    const json = (await res.json()) as SaleJson;
+    expect(res.status, json.error).toBe(200);
+    expect(json.sale).toMatchObject({ status: "completed", deposit_credit_pence: 0 });
+    expect(await ledgerStatuses(json.sale.id)).toEqual(["pending"]);
+
+    // The deposit's own payment lands now.
+    const landed = await postEvent({
+      id: evtId(),
+      type: "payment_intent.succeeded",
+      data: { object: { id: `pi_late_${id.slice(0, 8)}`, metadata: { bookingId: id, shopId: t.shop, type: "booking_deposit" } } },
+    });
+    expect(landed.status).toBe(200);
+    expect(await depositTx(id)).toEqual({ sale_id: null, status: "captured" });
+    // Cash commission is owed until the shop settles it: never "transferred".
+    expect(await ledgerStatuses(json.sale.id)).toEqual(["pending"]);
+  });
+});

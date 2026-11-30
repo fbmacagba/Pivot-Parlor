@@ -95,6 +95,14 @@ describe("bookingTotals with the customer bearing the commission", () => {
     expect(t.dueNowPence).toBe(0);
   });
 
+  it("needs no rates when the shop bears it: the quote does not send them then", () => {
+    const withoutRates = booking();
+    delete withoutRates.commission_rate;
+    delete withoutRates.retail_commission_rate;
+    const t = bookingTotals(withoutRates, { servicesPence: 0, retailPence: 1000 }, "1.00", "2.00");
+    expect(t).toMatchObject({ serviceFeePence: 0, totalPence: 3600, dueNowPence: 2350 });
+  });
+
   it("has no fee or total while the discount is unreadable", () => {
     const t = bookingTotals(customerPays(), NO_EXTRAS, "x", "");
     expect(t.totalPence).toBeNull();

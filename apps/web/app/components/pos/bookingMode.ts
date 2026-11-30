@@ -51,14 +51,15 @@ export function bookingTotals(
     discountError = DISCOUNT_BELOW_DEPOSIT;
     totalPence = null;
   }
+  // A shop that bears the commission adds no fee, and the quote sends no rates for it.
   let serviceFeePence = 0;
   if (totalPence !== null && base.discountPence !== null && booking.commission_bearer === "customer") {
     serviceFeePence = computeCommission({
       servicesPence,
       retailPence: extras.retailPence,
       discountPence: base.discountPence,
-      commissionRate: booking.commission_rate,
-      retailCommissionRate: booking.retail_commission_rate,
+      commissionRate: booking.commission_rate ?? 0,
+      retailCommissionRate: booking.retail_commission_rate ?? 0,
     }).commissionPence;
     totalPence += serviceFeePence;
   }

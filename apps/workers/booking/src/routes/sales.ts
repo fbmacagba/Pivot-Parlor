@@ -498,8 +498,12 @@ r.get("/:shopId/sales/booking-quote/:bookingId", async (c) => {
       deposit_credit_pence: q.depositCreditPence,
       deposit_note: q.depositNote,
       commission_bearer: q.commissionBearer,
-      commission_rate: q.commissionRate,
-      retail_commission_rate: q.retailCommissionRate,
+      // The rates are for the service fee the till adds when the customer
+      // bears the commission; a shop that bears it adds none, and staff are
+      // not shown its terms.
+      ...(q.commissionBearer === "customer"
+        ? { commission_rate: q.commissionRate, retail_commission_rate: q.retailCommissionRate }
+        : {}),
     },
   });
 });
@@ -629,6 +633,14 @@ async function refundedByPart(db: D1Database, shopId: string, saleId: string): P
   return { servicesPence: Number(row?.services ?? 0), retailPence: Number(row?.retail ?? 0) };
 }
 
+type TillRoomSale = {
+  subtotal_pence: number;
+  discount_pence: number;
+  refunded_pence: number;
+  deposit_credit_pence: number;
+};
+type TillRoomItem = { item_type: string; line_total_pence: number };
+
 /**
  * What each part of a booking sale can still refund at the till, and the most
  * the two together can. The deposit is credited against the services first
@@ -640,14 +652,6 @@ async function refundedByPart(db: D1Database, shopId: string, saleId: string): P
  * (a Stripe dashboard refund), and the parts' rounding can sit a penny above
  * it; any excess comes off the services first.
  */
-type TillRoomSale = {
-  subtotal_pence: number;
-  discount_pence: number;
-  refunded_pence: number;
-  deposit_credit_pence: number;
-};
-type TillRoomItem = { item_type: string; line_total_pence: number };
-
 async function tillRefundRoom(
   db: D1Database,
   shopId: string,

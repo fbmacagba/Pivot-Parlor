@@ -247,12 +247,28 @@ describe("GET /booking/shops/:shop/sales/booking-quote/:id", () => {
         base_price_pence: 2500,
         deposit_credit_pence: 1250,
         deposit_note: "credited",
+        // The shop bears the commission: the till adds no fee, so staff are
+        // not sent the shop's rates.
         commission_bearer: "shop",
-        commission_rate: 0.1,
-        retail_commission_rate: 0.1,
       },
     });
     expect((await dispatch("GET", path)).status).toBe(401);
+  });
+
+  it("sends the commission rates only when the customer bears the commission", async () => {
+    const s = await setup();
+    await env.DB.prepare("INSERT INTO shop_settings (shop_id, commission_bearer) VALUES (?, 'customer')").bind(s.shop).run();
+    await env.DB.prepare("UPDATE shops SET commission_rate = 0.12, retail_commission_rate = 0.25 WHERE id = ?").bind(s.shop).run();
+    const id = await booking(s);
+    const res = await dispatch("GET", `/booking/shops/${s.shop}/sales/booking-quote/${id}`, {
+      headers: { Authorization: `Bearer ${await tokenFor("staff", s.shop)}` },
+    });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { data: unknown }).data).toMatchObject({
+      commission_bearer: "customer",
+      commission_rate: 0.12,
+      retail_commission_rate: 0.25,
+    });
   });
 
   it("names the sale when an unpaid QR payment holds the booking, and only then", async () => {
